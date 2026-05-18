@@ -252,6 +252,128 @@ def pods_for_service(svc, pods: list) -> list:
     return out
 
 
+# Annotation key prefixes that GitOps tooling typically stamps onto managed
+# resources. Anthos Config Sync (the GCP GitOps offering) writes the
+# `configsync.gke.io/*` and `configmanagement.gke.io/*` families.
+GITOPS_ANNOTATION_PREFIXES = (
+    "configsync.gke.io/",
+    "configmanagement.gke.io/",
+    "config.k8s.io/",
+    "deploy.cloud.google.com/",
+    "clouddeploy.googleapis.com/",
+    "argocd.argoproj.io/",
+    "kustomize.toolkit.fluxcd.io/",
+    "helm.toolkit.fluxcd.io/",
+    "fluxcd.io/",
+)
+
+# Substrings that strongly suggest an annotation value is a git repo URL.
+GIT_URL_HINTS = (
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "source.developers.google.com",   # Cloud Source Repositories
+    "dev.azure.com",
+    "visualstudio.com",
+)
+
+# Known label keys that carry GitOps lineage (managed-by, app names, etc.)
+GITOPS_LABEL_PREFIXES = (
+    "app.kubernetes.io/",
+    "configsync.gke.io/",
+)
+
+# Sidecar / init container names that aren't the application itself.
+ISTIO_CONTAINER_NAMES = {"istio-proxy", "istio-init", "istio-validation"}
+
+
+def pod_images(pod) -> dict[str, list[dict[str, str]]]:
+    """Return {'app': [...], 'sidecar': [...], 'init': [...]} where each entry
+    is {'container': <name>, 'image': <full image ref>}."""
+    out: dict[str, list[dict[str, str]]] = {"app": [], "sidecar": [], "init": []}
+    spec = pod.spec
+    for c in (getattr(spec, "containers", None) or []):
+        bucket = "sidecar" if c.name in ISTIO_CONTAINER_NAMES else "app"
+        out[bucket].append({"container": c.name, "image": c.image})
+    for c in (getattr(spec, "init_containers", None) or []):
+        bucket = "sidecar" if c.name in ISTIO_CONTAINER_NAMES else "init"
+        out[bucket].append({"container": c.name, "image": c.image})
+    return out
+
+
+def _looks_like_repo_url(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    if v.startswith("git@") or v.endswith(".git"):
+        return True
+    if v.startswith(("http://", "https://", "ssh://")) and any(h in v for h in GIT_URL_HINTS):
+        return True
+    return any(h in v for h in GIT_URL_HINTS)
+
+
+def collect_gitops_metadata(
+    pod_annotations: dict, pod_labels: dict,
+    parent_annotations: dict | None, parent_labels: dict | None,
+) -> dict[str, Any]:
+    """Look for GitOps fingerprints on the pod and its owning controller.
+
+    Anthos Config Sync stamps annotations onto the *managed* resource — usually
+    the Deployment, not the Pod template. So we merge annotations from both
+    sources (parent wins on conflicts) before scanning."""
+    parent_annotations = parent_annotations or {}
+    parent_labels = parent_labels or {}
+    combined_annotations = {**(pod_annotations or {}), **parent_annotations}
+    combined_labels = {**(pod_labels or {}), **parent_labels}
+
+    matched_annotations: dict[str, str] = {}
+    repo_url_candidates: list[tuple[str, str]] = []
+    for k, v in combined_annotations.items():
+        if any(k.startswith(p) for p in GITOPS_ANNOTATION_PREFIXES):
+            matched_annotations[k] = v
+        if isinstance(v, str) and _looks_like_repo_url(v):
+            repo_url_candidates.append((k, v))
+
+    matched_labels: dict[str, str] = {}
+    for k, v in combined_labels.items():
+        if any(k.startswith(p) for p in GITOPS_LABEL_PREFIXES):
+            matched_labels[k] = v
+
+    # Best-effort: pick a likely "primary" repo URL out of the candidates.
+    primary_repo = ""
+    for k, v in repo_url_candidates:
+        if "source-repo" in k or "repo" in k.split("/")[-1]:
+            primary_repo = v
+            break
+    if not primary_repo and repo_url_candidates:
+        primary_repo = repo_url_candidates[0][1]
+
+    managed_by = (
+        matched_annotations.get("configsync.gke.io/manager")
+        or matched_annotations.get("configmanagement.gke.io/managed")
+        or matched_labels.get("app.kubernetes.io/managed-by")
+        or ""
+    )
+
+    return {
+        "managed_by": managed_by,
+        "repo_url": primary_repo,
+        "source_path": (
+            matched_annotations.get("configsync.gke.io/source-path")
+            or matched_annotations.get("configmanagement.gke.io/source-path")
+            or ""
+        ),
+        "source_revision": (
+            matched_annotations.get("configsync.gke.io/source-revision")
+            or matched_annotations.get("argocd.argoproj.io/sync-revision")
+            or ""
+        ),
+        "annotations": matched_annotations,
+        "labels": matched_labels,
+        "repo_url_candidates": repo_url_candidates,
+    }
+
+
 def workload_for_pod(pod, replicasets: dict) -> tuple[str, str] | None:
     """Walk pod → (ReplicaSet →) Deployment/StatefulSet/DaemonSet.
 
@@ -494,12 +616,39 @@ def collect_route_destination(
             if key in seen_workloads:
                 continue
             seen_workloads.add(key)
+
+            # Container images (separated app / sidecar / init).
+            images = pod_images(pod)
+
+            # GitOps lineage: pod metadata + the controller's metadata together.
+            parent_obj = None
+            if kind == "Deployment":
+                parent_obj = inspector.deployments.get((ns, name))
+            elif kind == "StatefulSet":
+                parent_obj = inspector.statefulsets.get((ns, name))
+            elif kind == "DaemonSet":
+                parent_obj = inspector.daemonsets.get((ns, name))
+            parent_annotations = (
+                parent_obj.metadata.annotations or {} if parent_obj else {}
+            )
+            parent_labels = (
+                parent_obj.metadata.labels or {} if parent_obj else {}
+            )
+            gitops = collect_gitops_metadata(
+                pod.metadata.annotations or {},
+                pod.metadata.labels or {},
+                parent_annotations,
+                parent_labels,
+            )
+
             workloads.append({
                 "kind": kind,
                 "name": name,
                 "namespace": ns,
                 "sample_pod": pod.metadata.name,
                 "labels": dict(pod.metadata.labels or {}),
+                "images": images,
+                "gitops": gitops,
             })
 
     # Per-workload policy + DR + path-rule resolution
@@ -696,6 +845,86 @@ def pill(text: str, cls: str = "") -> str:
     return f'<span class="pill {cls}">{esc(text)}</span>'
 
 
+def section(level: int, title_html: str, body_html: str, css_class: str = "") -> str:
+    """Render a collapsible <details> section. All headers are minimized by
+    default; the user can use the Expand-all toolbar to open them."""
+    cls = f' class="{css_class}"' if css_class else ""
+    return (
+        f'<details{cls}>'
+        f'<summary><h{level}>{title_html}</h{level}></summary>'
+        f'<div class="section-body">{body_html}</div>'
+        f'</details>'
+    )
+
+
+def render_images(images: dict[str, list[dict[str, str]]]) -> str:
+    rows = []
+    for bucket, label in (("app", "App"), ("init", "Init"), ("sidecar", "Sidecar")):
+        items = images.get(bucket) or []
+        if not items:
+            continue
+        cells = "<br>".join(
+            f'<code>{esc(it["container"])}</code> → <code>{esc(it["image"])}</code>'
+            for it in items
+        )
+        rows.append(f"<tr><th>{label}</th><td>{cells}</td></tr>")
+    if not rows:
+        return '<div class="muted">No container images found on the sample pod.</div>'
+    return f'<table class="kv">{"".join(rows)}</table>'
+
+
+def render_gitops(g: dict[str, Any]) -> str:
+    if not g or (not g["managed_by"] and not g["repo_url"]
+                 and not g["annotations"] and not g["labels"]):
+        return ('<div class="muted">No GitOps fingerprints found on the pod or its '
+                'controller — not deployed via a recognized GitOps tool.</div>')
+
+    rows = []
+    if g["managed_by"]:
+        rows.append(f"<tr><th>Managed by</th><td><code>{esc(g['managed_by'])}</code></td></tr>")
+    if g["repo_url"]:
+        rows.append(
+            f'<tr><th>Source repo</th>'
+            f'<td><a href="{esc(g["repo_url"])}" target="_blank" rel="noopener">'
+            f'<code>{esc(g["repo_url"])}</code></a></td></tr>'
+        )
+    if g["source_path"]:
+        rows.append(f"<tr><th>Path in repo</th><td><code>{esc(g['source_path'])}</code></td></tr>")
+    if g["source_revision"]:
+        rows.append(f"<tr><th>Revision</th><td><code>{esc(g['source_revision'])}</code></td></tr>")
+
+    # Other repo-shaped values we found but couldn't classify as the "primary"
+    extras = [(k, v) for (k, v) in g["repo_url_candidates"] if v != g["repo_url"]]
+    if extras:
+        extra_html = "<br>".join(
+            f'<code>{esc(k)}</code>: <code>{esc(v)}</code>' for k, v in extras
+        )
+        rows.append(f"<tr><th>Other repo-like values</th><td>{extra_html}</td></tr>")
+
+    body = f'<table class="kv">{"".join(rows)}</table>' if rows else ""
+
+    # Full annotation dump (always closed) so the user can verify lineage
+    extras_html: list[str] = []
+    if g["annotations"]:
+        ann = "<br>".join(
+            f'<code>{esc(k)}</code>: <code>{esc(v)}</code>' for k, v in g["annotations"].items()
+        )
+        extras_html.append(
+            f'<details><summary>GitOps annotations ({len(g["annotations"])})</summary>'
+            f'<div class="kv-block">{ann}</div></details>'
+        )
+    if g["labels"]:
+        lab = "<br>".join(
+            f'<code>{esc(k)}</code>: <code>{esc(v)}</code>' for k, v in g["labels"].items()
+        )
+        extras_html.append(
+            f'<details><summary>GitOps labels ({len(g["labels"])})</summary>'
+            f'<div class="kv-block">{lab}</div></details>'
+        )
+
+    return body + "".join(extras_html)
+
+
 def render_servers(servers: list[dict]) -> str:
     if not servers:
         return '<div class="muted">No `servers` configured on this Gateway.</div>'
@@ -866,8 +1095,45 @@ def render_peer_auth(peer_match: dict) -> str:
     return f'<div class="card subcard"><table class="kv">{"".join(rows)}</table></div>'
 
 
+def render_workload_block(wb: dict) -> str:
+    wl = wb["workload"]
+    title = (
+        f'Workload: <code>{esc(wl["kind"])}/{esc(wl["namespace"])}/{esc(wl["name"])}</code>'
+    )
+    parts = [
+        '<table class="kv">'
+        f'<tr><th>Sample pod</th><td><code>{esc(wl["sample_pod"])}</code></td></tr>'
+        f'<tr><th>Pod labels</th><td><code>{esc(wl["labels"])}</code></td></tr>'
+        '</table>'
+    ]
+    parts.append(section(5, "Images", render_images(wl.get("images") or {})))
+    parts.append(section(5, "GitOps source", render_gitops(wl.get("gitops") or {})))
+
+    if wb["authorization_policies"]:
+        body = "".join(render_authpolicy_block(ap) for ap in wb["authorization_policies"])
+    else:
+        body = ('<div class="muted">No AuthorizationPolicy targets this workload — '
+                'traffic is allowed by default.</div>')
+    parts.append(section(5, f"AuthorizationPolicies ({len(wb['authorization_policies'])})", body))
+
+    if wb["request_authentications"]:
+        body = "".join(render_request_auth(ra) for ra in wb["request_authentications"])
+    else:
+        body = ('<div class="muted">No RequestAuthentication targets this workload — '
+                'requests are not validated against any JWT issuer.</div>')
+    parts.append(section(5, f"RequestAuthentications ({len(wb['request_authentications'])})", body))
+
+    if wb["peer_authentications"]:
+        body = "".join(render_peer_auth(pa) for pa in wb["peer_authentications"])
+    else:
+        body = ('<div class="muted">No PeerAuthentication targets this workload — '
+                'mesh default applies.</div>')
+    parts.append(section(5, f"PeerAuthentications ({len(wb['peer_authentications'])})", body))
+
+    return section(4, title, "".join(parts), css_class="workload")
+
+
 def render_destination(dest: dict) -> str:
-    out = []
     bits = [f'host=<code>{esc(dest["host"])}</code>']
     if dest["subset"]:
         bits.append(f'subset=<code>{esc(dest["subset"])}</code>')
@@ -875,126 +1141,117 @@ def render_destination(dest: dict) -> str:
         bits.append(f'port=<code>{esc(dest["port"])}</code>')
     if dest["weight"] is not None:
         bits.append(f'weight=<code>{esc(dest["weight"])}</code>')
-    out.append(f'<h4>Destination: {" ".join(bits)}</h4>')
+    title = f'Destination: {" ".join(bits)}'
 
+    body_parts: list[str] = []
     if dest["service"]:
         s = dest["service"]
-        out.append(
+        body_parts.append(
             f'<table class="kv">'
             f'<tr><th>Service</th><td><code>{esc(s["namespace"])}/{esc(s["name"])}</code>'
             f' ({esc(s["type"])}, ClusterIP <code>{esc(s["cluster_ip"])}</code>)</td></tr>'
             f"</table>"
         )
     else:
-        out.append('<div class="muted">No matching Service found for this host.</div>')
+        body_parts.append('<div class="muted">No matching Service found for this host.</div>')
 
-    # Workloads + policies
     if not dest["workloads"]:
-        out.append('<div class="muted">No pods currently match the Service selector.</div>')
+        body_parts.append('<div class="muted">No pods currently match the Service selector.</div>')
     for wb in dest["workloads"]:
-        wl = wb["workload"]
-        out.append(
-            f'<div class="card subcard">'
-            f'<h4>Workload: <code>{esc(wl["kind"])}/{esc(wl["namespace"])}/{esc(wl["name"])}</code></h4>'
-            f'<table class="kv">'
-            f'<tr><th>Sample pod</th><td><code>{esc(wl["sample_pod"])}</code></td></tr>'
-            f'<tr><th>Pod labels</th><td><code>{esc(wl["labels"])}</code></td></tr>'
-            f"</table>"
-        )
-
-        if wb["authorization_policies"]:
-            out.append("<h4>AuthorizationPolicies</h4>")
-            for ap_block in wb["authorization_policies"]:
-                out.append(render_authpolicy_block(ap_block))
-        else:
-            out.append('<div class="muted">No AuthorizationPolicy targets this workload — '
-                       'traffic is allowed by default.</div>')
-
-        if wb["request_authentications"]:
-            out.append("<h4>RequestAuthentications</h4>")
-            for ra in wb["request_authentications"]:
-                out.append(render_request_auth(ra))
-        else:
-            out.append('<div class="muted">No RequestAuthentication targets this workload — '
-                       'requests are not validated against any JWT issuer.</div>')
-
-        if wb["peer_authentications"]:
-            out.append("<h4>PeerAuthentications</h4>")
-            for pa in wb["peer_authentications"]:
-                out.append(render_peer_auth(pa))
-        else:
-            out.append('<div class="muted">No PeerAuthentication targets this workload — '
-                       'mesh default applies.</div>')
-        out.append("</div>")
+        body_parts.append(render_workload_block(wb))
 
     if dest["destination_rules"]:
-        out.append("<h4>DestinationRules</h4>")
-        for drb in dest["destination_rules"]:
-            out.append(render_dr(drb))
+        body = "".join(render_dr(drb) for drb in dest["destination_rules"])
     else:
-        out.append('<div class="muted">No DestinationRule matches this host.</div>')
+        body = '<div class="muted">No DestinationRule matches this host.</div>'
+    body_parts.append(section(5, f"DestinationRules ({len(dest['destination_rules'])})", body))
 
-    return "\n".join(out)
+    return section(4, title, "".join(body_parts), css_class="destination")
 
 
 def render_route(route: dict) -> str:
-    out = [f'<div class="card subcard"><h4>Route: <code>{esc(route["name"])}</code></h4>']
-    out.append('<table class="kv">')
-    out.append(
+    title_paths = ", ".join(f"<code>{esc(m)}</code>" for m in route["match_summaries"])
+    title = f'Route: <code>{esc(route["name"])}</code> · paths: {title_paths}'
+    rows = []
+    rows.append(
         f'<tr><th>Path matches</th>'
         f'<td>{"<br>".join(f"<code>{esc(m)}</code>" for m in route["match_summaries"])}</td></tr>'
     )
     if route.get("rewrite"):
-        out.append(f'<tr><th>Rewrite</th><td><code>{esc(route["rewrite"])}</code></td></tr>')
+        rows.append(f'<tr><th>Rewrite</th><td><code>{esc(route["rewrite"])}</code></td></tr>')
     if route.get("redirect"):
-        out.append(f'<tr><th>Redirect</th><td><code>{esc(route["redirect"])}</code></td></tr>')
+        rows.append(f'<tr><th>Redirect</th><td><code>{esc(route["redirect"])}</code></td></tr>')
     if route.get("timeout"):
-        out.append(f'<tr><th>Timeout</th><td><code>{esc(route["timeout"])}</code></td></tr>')
+        rows.append(f'<tr><th>Timeout</th><td><code>{esc(route["timeout"])}</code></td></tr>')
     if route.get("retries"):
-        out.append(f'<tr><th>Retries</th><td><code>{esc(route["retries"])}</code></td></tr>')
-    out.append("</table>")
-    for dest in route["destinations"]:
-        out.append('<div class="proxy">' + render_destination(dest) + "</div>")
-    out.append("</div>")
-    return "\n".join(out)
+        rows.append(f'<tr><th>Retries</th><td><code>{esc(route["retries"])}</code></td></tr>')
+    body = f'<table class="kv">{"".join(rows)}</table>'
+    body += "".join(render_destination(d) for d in route["destinations"])
+    return section(4, title, body, css_class="route")
 
 
 def render_virtualservice(vs: dict) -> str:
-    out = [
-        f'<div class="product">'
-        f'<h4>VirtualService: <code>{esc(vs["namespace"])}/{esc(vs["name"])}</code></h4>'
-    ]
+    title = (
+        f'VirtualService: <code>{esc(vs["namespace"])}/{esc(vs["name"])}</code>'
+        f' · {len(vs["http_routes"])} route(s)'
+    )
+    parts: list[str] = []
     if vs["hosts"]:
-        out.append(
+        parts.append(
             f'<table class="kv"><tr><th>Hosts</th>'
             f'<td>{" ".join(pill(h) for h in vs["hosts"])}</td></tr></table>'
         )
     if not vs["http_routes"]:
-        out.append('<div class="muted">No HTTP routes defined (only TCP/TLS).</div>')
+        parts.append('<div class="muted">No HTTP routes defined (only TCP/TLS).</div>')
     for route in vs["http_routes"]:
-        out.append(render_route(route))
-    out.append("</div>")
-    return "\n".join(out)
+        parts.append(render_route(route))
+    return section(3, title, "".join(parts), css_class="virtualservice")
 
 
 CSS = """
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
      margin:0;padding:24px;background:#f5f7fa;color:#1f2937;line-height:1.5}
 h1{margin:0 0 4px;font-size:22px}
-h2{margin:0 0 8px;font-size:18px}
-h3{margin:0 0 8px;font-size:15px;color:#374151}
-h4{margin:0 0 8px;font-size:14px;color:#1f2937}
-.meta{color:#6b7280;font-size:13px;margin-bottom:24px}
+.meta{color:#6b7280;font-size:13px;margin-bottom:14px}
+.controls{margin:0 0 18px;display:flex;gap:8px;flex-wrap:wrap}
+.controls button{font-size:12px;padding:6px 12px;border:1px solid #d1d5db;
+                 background:#fff;border-radius:6px;cursor:pointer;color:#374151}
+.controls button:hover{background:#f3f4f6}
+
+/* All section headers are <details><summary><hN>…</hN></summary>… so the
+   document is a tree of collapsibles. Every level is closed by default. */
+details{margin:6px 0}
+details > summary{cursor:pointer;list-style:none;user-select:none;
+                  padding:6px 10px;border-radius:5px}
+details > summary::-webkit-details-marker{display:none}
+details > summary::before{content:'▸';display:inline-block;width:14px;
+                          color:#9ca3af;font-size:11px;transition:transform .1s}
+details[open] > summary::before{content:'▾'}
+details > summary > h2,
+details > summary > h3,
+details > summary > h4,
+details > summary > h5{display:inline;margin:0;font-weight:600}
+details > summary > h2{font-size:16px;color:#111827}
+details > summary > h3{font-size:14px;color:#374151}
+details > summary > h4{font-size:13px;color:#374151}
+details > summary > h5{font-size:12px;color:#4b5563;text-transform:uppercase;
+                       letter-spacing:.05em}
+.section-body{padding:6px 10px 6px 24px}
+
+/* Top-level Gateway card */
 .app{background:#fff;border:1px solid #e5e7eb;border-radius:8px;
-     margin-bottom:18px;overflow:hidden}
-.app > summary{padding:14px 18px;cursor:pointer;background:#f9fafb;
-               font-weight:600;list-style:none;display:flex;align-items:center;gap:10px}
-.app > summary::-webkit-details-marker{display:none}
-.app > summary::before{content:'▸';color:#9ca3af;font-size:12px}
-.app[open] > summary::before{content:'▾'}
-.app-body{padding:18px}
+     margin-bottom:14px;overflow:hidden}
+.app > summary{padding:12px 16px;background:#f9fafb;font-weight:600}
+.app-body{padding:14px 16px}
+
+/* Hierarchy hints — colored left bars at each nesting level */
+.virtualservice > .section-body{border-left:3px solid #6366f1;padding-left:14px}
+.route > .section-body{border-left:3px solid #10b981;padding-left:14px}
+.destination > .section-body{border-left:3px solid #f59e0b;padding-left:14px}
+.workload > .section-body{border-left:3px solid #ec4899;padding-left:14px}
+
 .card{background:#fff;border:1px solid #e5e7eb;border-radius:6px;
-      padding:12px 14px;margin:10px 0}
+      padding:10px 12px;margin:8px 0}
 .subcard{background:#fafafa}
 table.kv{border-collapse:collapse;width:100%;margin-top:6px;font-size:13px}
 table.kv th{text-align:left;font-weight:600;padding:5px 10px 5px 0;
@@ -1006,6 +1263,7 @@ table.flows th,table.flows td{padding:6px 8px;border-bottom:1px solid #f1f5f9;
 table.flows th{background:#f9fafb;font-weight:600;font-size:12px}
 code{background:#f3f4f6;border-radius:3px;padding:1px 5px;font-size:12px;
      font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;word-break:break-word}
+.kv-block{font-size:12px;line-height:1.6;padding:6px 0}
 .pill{display:inline-block;background:#eef2ff;color:#3730a3;
       font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;
       padding:2px 7px;border-radius:10px;margin:1px 2px}
@@ -1017,16 +1275,23 @@ code{background:#f3f4f6;border-radius:3px;padding:1px 5px;font-size:12px;
 .pill.scope-namespace{background:#dbeafe;color:#1e3a8a}
 .pill.scope-workload{background:#e0e7ff;color:#3730a3}
 .muted{color:#9ca3af;font-style:italic;font-size:12px}
-details > summary{cursor:pointer;color:#4f46e5;font-size:13px;margin:6px 0;
-                  user-select:none}
-details[open] > summary{margin-bottom:8px}
-.product{border-left:3px solid #6366f1;padding-left:12px;margin:14px 0}
-.proxy{border-left:3px solid #10b981;padding-left:12px;margin:12px 0}
 .toc{background:#fff;border:1px solid #e5e7eb;border-radius:8px;
      padding:14px 18px;margin-bottom:18px;font-size:13px}
 .toc a{color:#4f46e5;text-decoration:none;margin-right:14px;
        display:inline-block;margin-bottom:4px}
 .toc a:hover{text-decoration:underline}
+"""
+
+TOOLBAR_JS = """
+<script>
+function _setAllDetails(open){
+  document.querySelectorAll('details').forEach(function(d){ d.open = open; });
+}
+</script>
+<div class="controls">
+  <button onclick="_setAllDetails(true)">Expand all</button>
+  <button onclick="_setAllDetails(false)">Collapse all</button>
+</div>
 """
 
 
@@ -1041,6 +1306,7 @@ def render_html(context_name: str, report: list[dict]) -> str:
             f"Gateways: {len(report)} · "
             f"Generated: {datetime.now(timezone.utc).isoformat(timespec='seconds')}</div>"
         ),
+        TOOLBAR_JS,
     ]
 
     # TOC
@@ -1053,8 +1319,8 @@ def render_html(context_name: str, report: list[dict]) -> str:
     for g in report:
         anchor = f"{g['namespace']}--{g['name']}".replace("/", "-")
         parts.append(
-            f"<details class='app' id='gw-{esc(anchor)}' open>"
-            f"<summary>Gateway: {esc(g['namespace'])}/{esc(g['name'])}</summary>"
+            f"<details class='app' id='gw-{esc(anchor)}'>"
+            f"<summary><h2>Gateway: {esc(g['namespace'])}/{esc(g['name'])}</h2></summary>"
             f"<div class='app-body'>"
         )
 
@@ -1065,20 +1331,14 @@ def render_html(context_name: str, report: list[dict]) -> str:
                 f"<td><code>{esc(g['selector'])}</code></td></tr></table>"
             )
 
-        parts.append("<div class='card'><h3>Entry points</h3>")
-        parts.append(render_entry_points(g["entry_points"]))
-        parts.append("</div>")
+        parts.append(section(3, "Entry points", render_entry_points(g["entry_points"])))
+        parts.append(section(3, "Servers", render_servers(g["servers"])))
 
-        parts.append("<div class='card'><h3>Servers</h3>")
-        parts.append(render_servers(g["servers"]))
-        parts.append("</div>")
-
-        parts.append("<div class='card'><h3>VirtualServices attached</h3>")
         if not g["virtualservices"]:
-            parts.append('<div class="muted">No VirtualService attaches to this Gateway.</div>')
-        for vs in g["virtualservices"]:
-            parts.append(render_virtualservice(vs))
-        parts.append("</div>")
+            vs_body = '<div class="muted">No VirtualService attaches to this Gateway.</div>'
+        else:
+            vs_body = "".join(render_virtualservice(vs) for vs in g["virtualservices"])
+        parts.append(section(3, f"VirtualServices attached ({len(g['virtualservices'])})", vs_body))
 
         parts.append("</div></details>")
 
