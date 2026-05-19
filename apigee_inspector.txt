@@ -676,6 +676,19 @@ def esc(x: Any) -> str:
     return html.escape("" if x is None else str(x))
 
 
+def section(level: int, title_html: str, body_html: str, css_class: str = "") -> str:
+    """Render a collapsible <details> section with the title in <hN>. Every
+    section in the report starts closed; the toolbar at the top of the page
+    can expand or collapse them all at once."""
+    cls = f' class="{css_class}"' if css_class else ""
+    return (
+        f'<details{cls}>'
+        f'<summary><h{level}>{title_html}</h{level}></summary>'
+        f'<div class="section-body">{body_html}</div>'
+        f'</details>'
+    )
+
+
 def render_steps(steps: list[str]) -> str:
     if not steps:
         return '<span class="muted">(none)</span>'
@@ -703,16 +716,12 @@ def render_bundle(
 
     # Proxy endpoints (base path, route rules, applied policies)
     for pe in bundle.get("proxy_endpoints", []):
-        out.append(
-            f'<div class="card subcard"><h4>ProxyEndpoint: '
-            f'<code>{esc(pe["name"])}</code></h4>'
-        )
-        out.append('<table class="kv">')
-        out.append(
+        pe_body: list[str] = ['<table class="kv">']
+        pe_body.append(
             f'<tr><th>Base Path</th><td><code>{esc(pe["base_path"] or "—")}</code></td></tr>'
         )
         if pe["virtual_hosts"]:
-            out.append(
+            pe_body.append(
                 f'<tr><th>Virtual Hosts</th><td>{esc(", ".join(pe["virtual_hosts"]))}</td></tr>'
             )
         if pe["route_rules"]:
@@ -726,8 +735,8 @@ def render_bundle(
                 if rr["condition"]:
                     bits.append(f'when=<code>{esc(rr["condition"])}</code>')
                 rrs.append(" — ".join(bits))
-            out.append(f'<tr><th>Route Rules</th><td>{"<br>".join(rrs)}</td></tr>')
-        out.append("</table>")
+            pe_body.append(f'<tr><th>Route Rules</th><td>{"<br>".join(rrs)}</td></tr>')
+        pe_body.append("</table>")
 
         rows: list[str] = []
         rows.append(f'<tr><td>PreFlow</td><td>Request</td><td>{render_steps(pe["preflow_request"])}</td></tr>')
@@ -747,16 +756,18 @@ def render_bundle(
                 f'<tr><td>FaultRule: <code>{esc(fr["name"])}</code></td>'
                 f'<td>—</td><td>{render_steps(fr["steps"])}</td></tr>'
             )
-        out.append('<details open><summary>Applied policies (flows)</summary>')
-        out.append(_render_flow_table(rows))
-        out.append("</details></div>")
+        pe_body.append(section(6, "Applied policies (flows)", _render_flow_table(rows)))
+
+        out.append(section(
+            5,
+            f'ProxyEndpoint: <code>{esc(pe["name"])}</code>',
+            "".join(pe_body),
+            css_class="subcard",
+        ))
 
     # Target endpoints (target URL / server / path)
     for te in bundle.get("target_endpoints", []):
-        out.append(
-            f'<div class="card subcard"><h4>TargetEndpoint: '
-            f'<code>{esc(te["name"])}</code></h4>'
-        )
+        te_body: list[str] = []
         # Decide the effective TLS state. When target servers are in use the
         # bundle usually has no <SSLInfo>, so we fall back to the resolved
         # target server's `ssl_enabled`. With an explicit <URL>, derive it
@@ -781,9 +792,9 @@ def render_bundle(
             effective_ssl = te["ssl_enabled"]  # may be None
             ssl_note = ""
 
-        out.append('<table class="kv">')
+        te_body.append('<table class="kv">')
         if te["url"]:
-            out.append(f'<tr><th>Target URL</th><td><code>{esc(te["url"])}</code></td></tr>')
+            te_body.append(f'<tr><th>Target URL</th><td><code>{esc(te["url"])}</code></td></tr>')
         if te["load_balancer_servers"]:
             server_rows = []
             for srv_name in te["load_balancer_servers"]:
@@ -807,7 +818,7 @@ def render_bundle(
                         f'<code>{esc(srv_name)}</code> → '
                         f'<code>{esc(info["url"])}</code>{disabled}'
                     )
-            out.append(
+            te_body.append(
                 f'<tr><th>Target Servers</th><td>{"<br>".join(server_rows)}</td></tr>'
             )
 
@@ -817,18 +828,18 @@ def render_bundle(
         all_servers_resolved = bool(te["load_balancer_servers"]) and \
             len(valid_resolved) == len(te["load_balancer_servers"])
         if te["load_balancer_path"] and not all_servers_resolved:
-            out.append(
+            te_body.append(
                 f'<tr><th>LoadBalancer Path</th>'
                 f'<td><code>{esc(te["load_balancer_path"])}</code></td></tr>'
             )
 
         # SSL row: only when we actually know.
         if effective_ssl is not None:
-            out.append(
+            te_body.append(
                 f'<tr><th>SSL Enabled</th>'
                 f'<td>{"yes" if effective_ssl else "no"}{ssl_note}</td></tr>'
             )
-        out.append("</table>")
+        te_body.append("</table>")
 
         if te["flows"] or te["preflow_request"] or te["preflow_response"] \
                 or te["postflow_request"] or te["postflow_response"]:
@@ -843,26 +854,32 @@ def render_bundle(
                 rows.append(f'<tr><td>{label}</td><td>Response</td><td>{render_steps(f["response_steps"])}</td></tr>')
             rows.append(f'<tr><td>PostFlow</td><td>Request</td><td>{render_steps(te["postflow_request"])}</td></tr>')
             rows.append(f'<tr><td>PostFlow</td><td>Response</td><td>{render_steps(te["postflow_response"])}</td></tr>')
-            out.append('<details><summary>Applied policies (target flows)</summary>')
-            out.append(_render_flow_table(rows))
-            out.append("</details>")
-        out.append("</div>")
+            te_body.append(section(6, "Applied policies (target flows)", _render_flow_table(rows)))
+
+        out.append(section(
+            5,
+            f'TargetEndpoint: <code>{esc(te["name"])}</code>',
+            "".join(te_body),
+            css_class="subcard",
+        ))
 
     # Full policy inventory
     if bundle.get("policies"):
         by_type: dict[str, list[str]] = defaultdict(list)
         for p in bundle["policies"]:
             by_type[p["type"]].append(p["name"] or p["file"])
-        out.append(
-            f'<details><summary>All policies in bundle '
-            f'({len(bundle["policies"])})</summary><table class="kv">'
-        )
+        inv_rows = ['<table class="kv">']
         for t in sorted(by_type):
             names_html = " ".join(
                 f'<span class="pill">{esc(n)}</span>' for n in sorted(set(by_type[t]))
             )
-            out.append(f"<tr><th>{esc(t)}</th><td>{names_html}</td></tr>")
-        out.append("</table></details>")
+            inv_rows.append(f"<tr><th>{esc(t)}</th><td>{names_html}</td></tr>")
+        inv_rows.append("</table>")
+        out.append(section(
+            5,
+            f'All policies in bundle ({len(bundle["policies"])})',
+            "".join(inv_rows),
+        ))
 
     return "\n".join(out)
 
@@ -871,26 +888,52 @@ CSS = """
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
      margin:0;padding:24px;background:#f5f7fa;color:#1f2937;line-height:1.5}
 h1{margin:0 0 4px;font-size:22px}
-h2{margin:0 0 8px;font-size:18px}
-h3{margin:0 0 8px;font-size:15px;color:#374151}
-h4{margin:0 0 8px;font-size:14px;color:#1f2937}
-.meta{color:#6b7280;font-size:13px;margin-bottom:24px}
+.meta{color:#6b7280;font-size:13px;margin-bottom:14px}
+.controls{margin:0 0 18px;display:flex;gap:8px;flex-wrap:wrap}
+.controls button{font-size:12px;padding:6px 12px;border:1px solid #d1d5db;
+                 background:#fff;border-radius:6px;cursor:pointer;color:#374151}
+.controls button:hover{background:#f3f4f6}
+
+/* Every section header is wrapped in <details><summary><hN>…</hN></summary>… so
+   the document is a tree of collapsibles, all closed by default. */
+details{margin:6px 0}
+details > summary{cursor:pointer;list-style:none;user-select:none;
+                  padding:6px 10px;border-radius:5px}
+details > summary::-webkit-details-marker{display:none}
+details > summary::before{content:'▸';display:inline-block;width:14px;
+                          color:#9ca3af;font-size:11px;transition:transform .1s}
+details[open] > summary::before{content:'▾'}
+details > summary > h2,
+details > summary > h3,
+details > summary > h4,
+details > summary > h5,
+details > summary > h6{display:inline;margin:0;font-weight:600}
+details > summary > h2{font-size:16px;color:#111827}
+details > summary > h3{font-size:14px;color:#374151}
+details > summary > h4{font-size:13px;color:#374151}
+details > summary > h5{font-size:12px;color:#4b5563}
+details > summary > h6{font-size:11px;color:#6b7280;text-transform:uppercase;
+                       letter-spacing:.05em}
+.section-body{padding:6px 10px 6px 24px}
+
+/* Top-level App card */
 .app{background:#fff;border:1px solid #e5e7eb;border-radius:8px;
-     margin-bottom:18px;overflow:hidden}
-.app > summary{padding:14px 18px;cursor:pointer;background:#f9fafb;
-               font-weight:600;list-style:none;display:flex;align-items:center;gap:10px}
-.app > summary::-webkit-details-marker{display:none}
-.app > summary::before{content:'▸';color:#9ca3af;font-size:12px}
-.app[open] > summary::before{content:'▾'}
-.app-body{padding:18px}
+     margin-bottom:14px;overflow:hidden}
+.app > summary{padding:12px 16px;background:#f9fafb;font-weight:600;
+               display:flex;align-items:center;gap:10px}
+.app-body{padding:14px 16px}
+
 .status{font-size:11px;padding:2px 8px;border-radius:10px;text-transform:uppercase;
         letter-spacing:.04em}
 .status.approved{background:#dcfce7;color:#166534}
 .status.revoked,.status.expired{background:#fee2e2;color:#991b1b}
 .status.other{background:#e5e7eb;color:#374151}
-.card{background:#fff;border:1px solid #e5e7eb;border-radius:6px;
-      padding:12px 14px;margin:10px 0}
+
+/* Hierarchy hints: colored left bars on the section bodies of each nesting level */
+.product > .section-body{border-left:3px solid #6366f1;padding-left:14px}
+.proxy > .section-body{border-left:3px solid #10b981;padding-left:14px}
 .subcard{background:#fafafa}
+
 table.kv{border-collapse:collapse;width:100%;margin-top:6px;font-size:13px}
 table.kv th{text-align:left;font-weight:600;padding:5px 10px 5px 0;
             color:#374151;vertical-align:top;white-space:nowrap;width:170px}
@@ -907,20 +950,26 @@ code{background:#f3f4f6;border-radius:3px;padding:1px 5px;font-size:12px;
 .muted{color:#9ca3af;font-style:italic;font-size:12px}
 .error{color:#991b1b;background:#fef2f2;border:1px solid #fecaca;
        border-radius:4px;padding:8px 10px;font-size:13px;margin:6px 0}
-details > summary{cursor:pointer;color:#4f46e5;font-size:13px;margin:6px 0;
-                  user-select:none}
-details[open] > summary{margin-bottom:8px}
 .env-tag{display:inline-block;background:#fef3c7;color:#92400e;
          font-size:11px;padding:2px 7px;border-radius:3px;margin-right:6px;
          font-weight:600}
-.product{border-left:3px solid #6366f1;padding-left:12px;margin:14px 0}
-.proxy{border-left:3px solid #10b981;padding-left:12px;margin:12px 0}
 .toc{background:#fff;border:1px solid #e5e7eb;border-radius:8px;
      padding:14px 18px;margin-bottom:18px;font-size:13px}
 .toc a{color:#4f46e5;text-decoration:none;margin-right:14px;
        display:inline-block;margin-bottom:4px}
 .toc a:hover{text-decoration:underline}
-.dep-header{margin:8px 0 4px;font-size:13px;color:#374151}
+"""
+
+TOOLBAR_JS = """
+<script>
+function _setAllDetails(open){
+  document.querySelectorAll('details').forEach(function(d){ d.open = open; });
+}
+</script>
+<div class="controls">
+  <button onclick="_setAllDetails(true)">Expand all</button>
+  <button onclick="_setAllDetails(false)">Collapse all</button>
+</div>
 """
 
 
@@ -944,6 +993,7 @@ def render_html(
             )
             + "</div>"
         ),
+        TOOLBAR_JS,
     ]
 
     # Table of contents
@@ -957,90 +1007,113 @@ def render_html(
         anchor = esc(app.get("appId") or app.get("name") or "")
         status = (app.get("status") or "").lower()
         status_cls = status if status in ("approved", "revoked", "expired") else "other"
-        parts.append(
-            f"<details class='app' id='app-{anchor}' open>"
-            f"<summary>{esc(app.get('name') or '(unnamed)')} "
-            f"<span class='status {status_cls}'>{esc(app.get('status') or 'n/a')}</span>"
-            f"</summary><div class='app-body'>"
-        )
 
-        # App overview
-        parts.append("<table class='kv'>")
-        parts.append(f"<tr><th>App ID</th><td><code>{esc(app.get('appId'))}</code></td></tr>")
+        # App body — every section inside is a closed <details>.
+        body_parts: list[str] = []
+
+        body_parts.append("<table class='kv'>")
+        body_parts.append(f"<tr><th>App ID</th><td><code>{esc(app.get('appId'))}</code></td></tr>")
         if app.get("developerEmail") or app.get("developerId"):
-            parts.append(
+            body_parts.append(
                 f"<tr><th>Developer</th><td>{esc(app.get('developerEmail') or app.get('developerId'))}</td></tr>"
             )
         if app.get("createdAt"):
-            parts.append(f"<tr><th>Created</th><td>{esc(app['createdAt'])}</td></tr>")
+            body_parts.append(f"<tr><th>Created</th><td>{esc(app['createdAt'])}</td></tr>")
         if app.get("lastModifiedAt"):
-            parts.append(f"<tr><th>Last modified</th><td>{esc(app['lastModifiedAt'])}</td></tr>")
-        parts.append("</table>")
+            body_parts.append(f"<tr><th>Last modified</th><td>{esc(app['lastModifiedAt'])}</td></tr>")
+        body_parts.append("</table>")
 
         if app.get("error"):
-            parts.append(f"<div class='error'>Inspection error: {esc(app['error'])}</div>")
+            body_parts.append(f"<div class='error'>Inspection error: {esc(app['error'])}</div>")
 
-        # Custom attributes
-        parts.append("<div class='card'><h3>Custom Attributes</h3>")
+        # Custom attributes — collapsed.
         if app.get("attributes"):
-            parts.append("<table class='kv'>")
+            attr_rows = ["<table class='kv'>"]
             for attr in app["attributes"]:
-                parts.append(
+                attr_rows.append(
                     f"<tr><th>{esc(attr.get('name'))}</th>"
                     f"<td>{esc(attr.get('value'))}</td></tr>"
                 )
-            parts.append("</table>")
+            attr_rows.append("</table>")
+            attr_body = "".join(attr_rows)
         else:
-            parts.append("<div class='muted'>No custom attributes.</div>")
-        parts.append("</div>")
+            attr_body = "<div class='muted'>No custom attributes.</div>"
+        body_parts.append(section(
+            3, f"Custom Attributes ({len(app.get('attributes') or [])})", attr_body
+        ))
 
-        # API products
-        parts.append("<div class='card'><h3>API Products</h3>")
-        if not app.get("products"):
-            parts.append("<div class='muted'>No API products associated.</div>")
-        for prod in app.get("products", []):
-            parts.append("<div class='product'>")
-            title = esc(prod["name"])
-            if prod.get("displayName"):
-                title += f" <span class='muted'>— {esc(prod['displayName'])}</span>"
-            parts.append(f"<h4>{title}</h4>")
-
-            parts.append("<table class='kv'>")
-            parts.append(
+        # API products — collapsed, each product also collapsed.
+        products = app.get("products") or []
+        prod_blocks: list[str] = []
+        if not products:
+            prod_blocks.append("<div class='muted'>No API products associated.</div>")
+        for prod in products:
+            prod_inner: list[str] = []
+            prod_inner.append("<table class='kv'>")
+            prod_inner.append(
                 f"<tr><th>Credential status</th><td>{esc(prod.get('credential_status') or '—')}</td></tr>"
             )
             if prod.get("environments"):
                 envs = " ".join(f"<span class='env-tag'>{esc(e)}</span>" for e in prod["environments"])
-                parts.append(f"<tr><th>Product environments</th><td>{envs}</td></tr>")
+                prod_inner.append(f"<tr><th>Product environments</th><td>{envs}</td></tr>")
             if prod.get("approvalType"):
-                parts.append(f"<tr><th>Approval type</th><td>{esc(prod['approvalType'])}</td></tr>")
+                prod_inner.append(f"<tr><th>Approval type</th><td>{esc(prod['approvalType'])}</td></tr>")
             if prod.get("scopes"):
-                parts.append(f"<tr><th>Scopes</th><td>{esc(', '.join(prod['scopes']))}</td></tr>")
-            parts.append("</table>")
+                prod_inner.append(f"<tr><th>Scopes</th><td>{esc(', '.join(prod['scopes']))}</td></tr>")
+            prod_inner.append("</table>")
 
             if prod.get("error"):
-                parts.append(f"<div class='error'>Could not load product: {esc(prod['error'])}</div>")
+                prod_inner.append(
+                    f"<div class='error'>Could not load product: {esc(prod['error'])}</div>"
+                )
 
-            if not prod.get("proxies"):
-                parts.append("<div class='muted'>No API proxies on this product.</div>")
-            for proxy_block in prod.get("proxies", []):
-                parts.append("<div class='proxy'>")
-                parts.append(f"<h4>Proxy: <code>{esc(proxy_block['proxy'])}</code></h4>")
+            proxy_list = prod.get("proxies") or []
+            if not proxy_list:
+                prod_inner.append("<div class='muted'>No API proxies on this product.</div>")
+            for proxy_block in proxy_list:
+                proxy_inner: list[str] = []
                 deployments = proxy_block.get("deployments", [])
                 if not deployments:
-                    parts.append("<div class='muted'>Not deployed in any environment.</div>")
-                for dep in deployments:
-                    parts.append(
-                        f"<div class='dep-header'>"
-                        f"<span class='env-tag'>{esc(dep['environment'])}</span>"
-                        f"revision <code>{esc(dep['revision'])}</code></div>"
+                    proxy_inner.append(
+                        "<div class='muted'>Not deployed in any environment.</div>"
                     )
-                    parts.append(render_bundle(dep["bundle"], dep.get("resolved_targets")))
-                parts.append("</div>")  # /proxy
-            parts.append("</div>")  # /product
-        parts.append("</div>")  # /products card
+                for dep in deployments:
+                    dep_body = render_bundle(dep["bundle"], dep.get("resolved_targets"))
+                    dep_title = (
+                        f"<span class='env-tag'>{esc(dep['environment'])}</span>"
+                        f"revision <code>{esc(dep['revision'])}</code>"
+                    )
+                    proxy_inner.append(section(5, dep_title, dep_body))
+                prod_inner.append(section(
+                    4,
+                    f"Proxy: <code>{esc(proxy_block['proxy'])}</code> "
+                    f"<span class='muted'>· {len(deployments)} deployment(s)</span>",
+                    "".join(proxy_inner),
+                    css_class="proxy",
+                ))
 
-        parts.append("</div></details>")  # /app-body /app
+            prod_title = esc(prod["name"])
+            if prod.get("displayName"):
+                prod_title += f" <span class='muted'>— {esc(prod['displayName'])}</span>"
+            prod_blocks.append(section(
+                4,
+                f"Product: {prod_title}",
+                "".join(prod_inner),
+                css_class="product",
+            ))
+        body_parts.append(section(
+            3, f"API Products ({len(products)})", "".join(prod_blocks)
+        ))
+
+        # Final wrap: the app itself is the only "always-rendered" header.
+        parts.append(
+            f"<details class='app' id='app-{anchor}'>"
+            f"<summary><h2>{esc(app.get('name') or '(unnamed)')} "
+            f"<span class='status {status_cls}'>{esc(app.get('status') or 'n/a')}</span>"
+            f"</h2></summary><div class='app-body'>"
+            + "".join(body_parts)
+            + "</div></details>"
+        )
 
     parts.append("</body></html>")
     return "\n".join(parts)
