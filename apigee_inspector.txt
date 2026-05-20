@@ -168,6 +168,12 @@ import requests
 APIGEE_ORG    = "<your-apigee-org>"        # e.g. "acme-prod"
 APIGEE_TOKEN  = "<paste-bearer-token>"     # output of `gcloud auth print-access-token`
 
+# GCP project that hosts the Apigee org. Used to build deep links into the
+# Cloud Console (e.g. https://console.cloud.google.com/apigee/proxies/...).
+# Leave empty to fall back to APIGEE_ORG — in the common Apigee X setup the
+# org name and the project ID are the same string.
+GCP_PROJECT   = ""
+
 # ---- Forward proxy (NTLMv2) ------------------------------------------------
 # Set USE_PROXY = True if all traffic to apigee.googleapis.com must go through
 # the corporate forward proxy that requires NTLMv2 authentication.
@@ -676,6 +682,36 @@ def esc(x: Any) -> str:
     return html.escape("" if x is None else str(x))
 
 
+GCP_CONSOLE_BASE = "https://console.cloud.google.com/apigee"
+
+
+def gcp_proxy_url(project: str, proxy: str) -> str:
+    """Deep link to the proxy's overview page in the Cloud Console."""
+    if not project or not proxy:
+        return ""
+    from urllib.parse import quote
+    return f"{GCP_CONSOLE_BASE}/proxies/{quote(proxy, safe='')}/overview?project={quote(project, safe='')}"
+
+
+def gcp_proxy_revision_url(project: str, proxy: str, revision: str) -> str:
+    """Deep link to a specific revision in the Develop view."""
+    if not project or not proxy or not revision:
+        return ""
+    from urllib.parse import quote
+    return (
+        f"{GCP_CONSOLE_BASE}/proxies/{quote(proxy, safe='')}/develop/"
+        f"{quote(str(revision), safe='')}?project={quote(project, safe='')}"
+    )
+
+
+def gcp_app_url(project: str, app_id: str) -> str:
+    """Deep link to the developer app's detail page."""
+    if not project or not app_id:
+        return ""
+    from urllib.parse import quote
+    return f"{GCP_CONSOLE_BASE}/apps/{quote(app_id, safe='')}?project={quote(project, safe='')}"
+
+
 def section(level: int, title_html: str, body_html: str, css_class: str = "") -> str:
     """Render a collapsible <details> section with the title in <hN>. Every
     section in the report starts closed; the toolbar at the top of the page
@@ -958,6 +994,10 @@ code{background:#f3f4f6;border-radius:3px;padding:1px 5px;font-size:12px;
 .toc a{color:#4f46e5;text-decoration:none;margin-right:14px;
        display:inline-block;margin-bottom:4px}
 .toc a:hover{text-decoration:underline}
+.console-link{margin:6px 0 10px}
+.console-link a,.console-inline{color:#1a73e8;text-decoration:none;font-size:12px}
+.console-link a:hover,.console-inline:hover{text-decoration:underline}
+.console-inline{margin-left:8px;font-weight:normal}
 """
 
 TOOLBAR_JS = """
@@ -977,6 +1017,7 @@ def render_html(
     org: str,
     apps_data: list[dict[str, Any]],
     cache_info: dict[str, Any] | None = None,
+    gcp_project: str = "",
 ) -> str:
     parts: list[str] = [
         "<!doctype html><html><head><meta charset='utf-8'>",
@@ -1021,10 +1062,47 @@ def render_html(
             body_parts.append(f"<tr><th>Created</th><td>{esc(app['createdAt'])}</td></tr>")
         if app.get("lastModifiedAt"):
             body_parts.append(f"<tr><th>Last modified</th><td>{esc(app['lastModifiedAt'])}</td></tr>")
+        # GCP Console deep link to the app, when we know the project.
+        app_console = gcp_app_url(gcp_project, app.get("appId") or "")
+        if app_console:
+            body_parts.append(
+                f"<tr><th>GCP Console</th>"
+                f"<td><a href='{esc(app_console)}' target='_blank' rel='noopener'>"
+                f"Open this app in Cloud Console ↗</a></td></tr>"
+            )
         body_parts.append("</table>")
 
         if app.get("error"):
             body_parts.append(f"<div class='error'>Inspection error: {esc(app['error'])}</div>")
+
+        # Credentials — show consumer keys (client IDs) and their status.
+        # NOTE: consumer SECRETS are deliberately not included in the rendered
+        # HTML, since the report is generally a sharable artifact.
+        credentials = app.get("credentials") or []
+        if credentials:
+            cred_rows = ["<table class='flows'>"
+                         "<tr><th>Client ID (consumer key)</th><th>Status</th>"
+                         "<th>Scopes</th><th>Products</th></tr>"]
+            for c in credentials:
+                status = (c.get("status") or "").lower()
+                status_cls = status if status in ("approved", "revoked", "expired") else "other"
+                scopes_text = ", ".join(c.get("scopes") or [])
+                scopes_cell = esc(scopes_text) if scopes_text else '<span class="muted">—</span>'
+                cred_rows.append(
+                    f"<tr>"
+                    f"<td><code>{esc(c.get('consumer_key') or '—')}</code></td>"
+                    f"<td><span class='status {status_cls}'>{esc(c.get('status') or 'n/a')}</span></td>"
+                    f"<td>{scopes_cell}</td>"
+                    f"<td>{esc(c.get('product_count'))}</td>"
+                    f"</tr>"
+                )
+            cred_rows.append("</table>")
+            cred_body = "".join(cred_rows)
+        else:
+            cred_body = "<div class='muted'>No credentials on this app.</div>"
+        body_parts.append(section(
+            3, f"Client IDs / Credentials ({len(credentials)})", cred_body
+        ))
 
         # Custom attributes — collapsed.
         if app.get("attributes"):
@@ -1073,15 +1151,35 @@ def render_html(
             for proxy_block in proxy_list:
                 proxy_inner: list[str] = []
                 deployments = proxy_block.get("deployments", [])
+
+                # GCP Console link to the proxy overview (if we know the project).
+                proxy_overview = gcp_proxy_url(gcp_project, proxy_block["proxy"])
+                if proxy_overview:
+                    proxy_inner.append(
+                        f"<div class='console-link'>"
+                        f"<a href='{esc(proxy_overview)}' target='_blank' rel='noopener'>"
+                        f"Open <code>{esc(proxy_block['proxy'])}</code> in Cloud Console ↗"
+                        f"</a></div>"
+                    )
+
                 if not deployments:
                     proxy_inner.append(
                         "<div class='muted'>Not deployed in any environment.</div>"
                     )
                 for dep in deployments:
                     dep_body = render_bundle(dep["bundle"], dep.get("resolved_targets"))
+                    rev_url = gcp_proxy_revision_url(
+                        gcp_project, proxy_block["proxy"], dep["revision"]
+                    )
+                    rev_link = (
+                        f" <a class='console-inline' href='{esc(rev_url)}' "
+                        f"target='_blank' rel='noopener'>Open revision in Cloud Console ↗</a>"
+                        if rev_url else ""
+                    )
                     dep_title = (
                         f"<span class='env-tag'>{esc(dep['environment'])}</span>"
                         f"revision <code>{esc(dep['revision'])}</code>"
+                        + rev_link
                     )
                     proxy_inner.append(section(5, dep_title, dep_body))
                 prod_inner.append(section(
@@ -1125,6 +1223,20 @@ def render_html(
 
 def collect_app_data(client: ApigeeClient, app: dict[str, Any]) -> dict[str, Any]:
     """Gather products → proxies → deployments → bundles for a single app."""
+    # Credentials — surface the consumer keys (client IDs). The consumer SECRET
+    # is intentionally NOT stored on the report data: it would end up in the
+    # rendered HTML, which is generally a sharable artifact.
+    credentials_out: list[dict[str, Any]] = []
+    for cred in app.get("credentials") or []:
+        credentials_out.append({
+            "consumer_key": cred.get("consumerKey", ""),
+            "status": cred.get("status", "") or "",
+            "issued_at": cred.get("issuedAt"),
+            "expires_at": cred.get("expiresAt"),
+            "scopes": [s for s in (cred.get("scopes") or []) if s],
+            "product_count": len(cred.get("apiProducts") or []),
+        })
+
     # Unique API products referenced by any credential, keeping the best status
     products_seen: dict[str, str] = {}
     for cred in app.get("credentials") or []:
@@ -1238,6 +1350,7 @@ def collect_app_data(client: ApigeeClient, app: dict[str, Any]) -> dict[str, Any
         "createdAt": app.get("createdAt"),
         "lastModifiedAt": app.get("lastModifiedAt"),
         "attributes": app.get("attributes") or [],
+        "credentials": credentials_out,
         "products": products_out,
     }
 
@@ -1267,6 +1380,9 @@ def main() -> int:
                         help="Limit number of apps inspected (for debugging).")
     parser.add_argument("--no-proxy", action="store_true",
                         help="Disable the NTLM forward proxy even if USE_PROXY=True.")
+    parser.add_argument("--gcp-project", default=None,
+                        help="GCP project hosting the Apigee org. Used for Cloud "
+                             "Console deep links. Defaults to GCP_PROJECT / APIGEE_ORG.")
     args = parser.parse_args()
 
     org = _resolve(args.org, "APIGEE_ORG", APIGEE_ORG)
@@ -1349,7 +1465,14 @@ def main() -> int:
     cache_info = (
         {"hits": cache.hits, "misses": cache.misses} if cache else None
     )
-    html_out = render_html(org, collected, cache_info=cache_info)
+    # GCP project for Cloud Console deep links: CLI > env > CONFIG > APIGEE_ORG.
+    gcp_project = (
+        args.gcp_project
+        or os.environ.get("GCP_PROJECT")
+        or (GCP_PROJECT if not GCP_PROJECT.startswith("<") else "")
+        or org
+    )
+    html_out = render_html(org, collected, cache_info=cache_info, gcp_project=gcp_project)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(html_out)
     print(f"[*] Wrote {output_path} ({len(html_out):,} bytes).", file=sys.stderr)
