@@ -1,0 +1,2392 @@
+#!/usr/bin/env python3
+"""
+apigee_inspector.py — Inspect an Apigee X / Hybrid organization.
+
+For every developer app in the org:
+  1. List the app's custom attributes.
+  2. List the API products associated with the app's credentials.
+  3. For each API product, list the API proxies it grants access to.
+  4. For each proxy, look up the deployed revision in every environment.
+  5. Download the deployed revision bundle (.zip) and parse the proxy XML
+     to extract:
+        - Base path(s)
+        - HTTP methods (GET/POST/…) and path suffix per conditional flow
+        - Target URL / target server / target path
+        - Policies applied in PreFlow / Flow / PostFlow / FaultRules
+        - Full list of policy files in the bundle (XML viewable in the UI)
+  6. Resolve every FlowCallout policy to its shared flow: fetch the
+     shared-flow bundle deployed in the same environment and list its
+     steps and policies (recursively if a shared flow calls another one).
+
+API proxies that are NOT reachable through any developer app (no
+product/app association) are additionally listed in their own report
+section with the same level of detail.
+
+Output: a single self-contained HTML report, including:
+  - Sticky toolbar with a fast text search (highlights + prev/next
+    navigation — replaces laggy Ctrl+F on the huge DOM).
+  - "Best-match API" search: paste a full URL such as
+    api.example.com/api/test/get/columns and endpoints are ranked by how
+    many leading path segments they match (MatchesPath wildcards * and **
+    are honored).
+  - Click any policy pill to view that policy's XML in a modal.
+
+Configuration (edit the CONFIG block below) or override via CLI / env vars.
+
+Dependencies:
+    pip install requests requests-ntlm2
+
+Usage:
+    python apigee_inspector.py --output apigee_report.html
+"""
+from __future__ import annotations
+
+# ============================================================================
+# MD4 compatibility shim — MUST run before requests-ntlm2 / ntlm-auth import.
+# ============================================================================
+# OpenSSL 3.x (shipped with Python 3.9+ on most modern distros and on Windows
+# Python ≥ 3.11) disables MD4 by default. NTLMv2 still needs MD4 to compute
+# the password hash, so without this shim you get:
+#     ValueError: unsupported hash type md4
+# the first time the proxy auth handshake runs. We install a pure-Python
+# RFC 1320 MD4 and monkey-patch hashlib.new so any caller — including
+# ntlm-auth deep inside requests-ntlm2 — transparently gets a working MD4.
+
+import hashlib as _hashlib
+import struct as _struct
+
+_MD4_MASK = 0xFFFFFFFF
+_MD4_INIT = (0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476)
+
+
+def _md4_lrot(x: int, n: int) -> int:
+    return ((x << n) | (x >> (32 - n))) & _MD4_MASK
+
+
+def _md4_digest(msg: bytes) -> bytes:
+    """Compute the MD4 digest of `msg` per RFC 1320."""
+    a, b, c, d = _MD4_INIT
+    ml = len(msg)
+    msg = bytes(msg) + b"\x80"
+    while len(msg) % 64 != 56:
+        msg += b"\x00"
+    msg += _struct.pack("<Q", ml * 8)
+
+    _round1 = ((0, 3), (1, 7), (2, 11), (3, 19), (4, 3), (5, 7), (6, 11), (7, 19),
+               (8, 3), (9, 7), (10, 11), (11, 19), (12, 3), (13, 7), (14, 11), (15, 19))
+    _round2 = ((0, 3), (4, 5), (8, 9), (12, 13), (1, 3), (5, 5), (9, 9), (13, 13),
+               (2, 3), (6, 5), (10, 9), (14, 13), (3, 3), (7, 5), (11, 9), (15, 13))
+    _round3 = ((0, 3), (8, 9), (4, 11), (12, 15), (2, 3), (10, 9), (6, 11), (14, 15),
+               (1, 3), (9, 9), (5, 11), (13, 15), (3, 3), (11, 9), (7, 11), (15, 15))
+
+    for off in range(0, len(msg), 64):
+        X = _struct.unpack("<16I", msg[off:off + 64])
+        aa, bb, cc, dd = a, b, c, d
+
+        for k, s in _round1:
+            F = (b & c) | ((~b) & _MD4_MASK & d)
+            t = (a + F + X[k]) & _MD4_MASK
+            a, b, c, d = d, _md4_lrot(t, s), b, c
+        for k, s in _round2:
+            G = (b & c) | (b & d) | (c & d)
+            t = (a + G + X[k] + 0x5A827999) & _MD4_MASK
+            a, b, c, d = d, _md4_lrot(t, s), b, c
+        for k, s in _round3:
+            H = b ^ c ^ d
+            t = (a + H + X[k] + 0x6ED9EBA1) & _MD4_MASK
+            a, b, c, d = d, _md4_lrot(t, s), b, c
+
+        a = (a + aa) & _MD4_MASK
+        b = (b + bb) & _MD4_MASK
+        c = (c + cc) & _MD4_MASK
+        d = (d + dd) & _MD4_MASK
+
+    return _struct.pack("<4I", a, b, c, d)
+
+
+class _PurePythonMD4:
+    """hashlib-compatible wrapper around the pure-Python MD4 implementation."""
+    name = "md4"
+    digest_size = 16
+    block_size = 64
+
+    def __init__(self, data=b""):
+        self._buf = b""
+        if data:
+            self.update(data)
+
+    def update(self, data) -> None:
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._buf += bytes(data)
+
+    def digest(self) -> bytes:
+        return _md4_digest(self._buf)
+
+    def hexdigest(self) -> str:
+        return self.digest().hex()
+
+    def copy(self) -> "_PurePythonMD4":
+        c = _PurePythonMD4()
+        c._buf = self._buf
+        return c
+
+
+def _install_md4_shim() -> None:
+    """If the native hashlib MD4 is unavailable (OpenSSL 3.x), monkey-patch
+    hashlib.new('md4') to return our pure-Python implementation."""
+    try:
+        _hashlib.new("md4").digest()
+        return  # native MD4 works — nothing to do
+    except Exception:
+        pass
+
+    _orig_new = _hashlib.new
+
+    def _patched_new(name, data=b"", **kwargs):
+        if isinstance(name, (bytes, bytearray)):
+            name = name.decode("ascii", errors="ignore")
+        if isinstance(name, str) and name.lower() == "md4":
+            return _PurePythonMD4(data)
+        return _orig_new(name, data, **kwargs)
+
+    _hashlib.new = _patched_new
+    # Some libraries reach for hashlib.md4 directly.
+    _hashlib.md4 = _PurePythonMD4  # type: ignore[attr-defined]
+
+
+_install_md4_shim()
+
+
+import argparse
+import html
+import io
+import json
+import os
+import re
+import sys
+import zipfile
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import Any
+from xml.etree import ElementTree as ET
+
+import requests
+
+# ============================================================================
+# CONFIG — fill these in before running.
+# ============================================================================
+# SECURITY: Apigee bearer tokens are short-lived (≈1 hour for tokens minted via
+#   `gcloud auth print-access-token`) and are credentials. Do NOT commit this
+#   file to source control after pasting a real token. Prefer pulling the token
+#   from a secret manager or an env var (APIGEE_TOKEN) at run time.
+
+APIGEE_ORG    = "<your-apigee-org>"        # e.g. "acme-prod"
+APIGEE_TOKEN  = "<paste-bearer-token>"     # output of `gcloud auth print-access-token`
+
+# GCP project that hosts the Apigee org. Used to build deep links into the
+# Cloud Console (e.g. https://console.cloud.google.com/apigee/proxies/...).
+# Leave empty to fall back to APIGEE_ORG — in the common Apigee X setup the
+# org name and the project ID are the same string.
+GCP_PROJECT   = ""
+
+# ---- Forward proxy (NTLMv2) ------------------------------------------------
+# Set USE_PROXY = True if all traffic to apigee.googleapis.com must go through
+# the corporate forward proxy that requires NTLMv2 authentication.
+
+USE_PROXY      = True
+PROXY_URL      = "http://proxy.corp.local:8080"   # scheme://host:port (NO creds in URL)
+PROXY_USERNAME = "<windows-username>"             # NOT including the domain
+PROXY_PASSWORD = "<windows-password>"
+PROXY_DOMAIN   = "<WINDOWS_DOMAIN>"               # e.g. "CORP"  (use "" if not needed)
+# A workstation/host name presented in the NTLMv2 message. Leave "" to autodetect.
+PROXY_WORKSTATION = ""
+# Verify the proxy's TLS chain? Some corp proxies do TLS interception with an
+# internal CA — set this to the CA bundle path, or False to disable (last resort).
+TLS_VERIFY = True
+
+# ---- Bundle cache ----------------------------------------------------------
+# Apigee proxy revisions are immutable: once revision N is created, its bundle
+# never changes. So a parsed bundle keyed by (proxy, revision) stays valid
+# across runs. On the next run we re-check each proxy's currently deployed
+# revision (cheap) and skip the (expensive) bundle download whenever the
+# revision number is something we've already parsed.
+CACHE_PATH = "apigee_inspector_cache.json"
+
+APIGEE_BASE = "https://apigee.googleapis.com/v1"
+# v3: policies now carry their XML content + FlowCallout shared-flow refs,
+#     flows carry parsed verbs/paths, shared-flow bundles are cached too.
+#     Old caches are discarded automatically (bundles get re-downloaded once).
+CACHE_SCHEMA_VERSION = 3   # bump when the parsed-bundle shape changes
+
+
+# ============================================================================
+# Forward proxy (NTLMv2) transport
+# ============================================================================
+# Uses `requests-ntlm2` which provides an HttpNtlmAdapter that handles the
+# CONNECT-time NTLMv2 handshake required by Windows / ISA / Squid-NTLM proxies.
+
+def build_session(
+    token: str,
+    *,
+    use_proxy: bool = False,
+    proxy_url: str = "",
+    proxy_username: str = "",
+    proxy_password: str = "",
+    proxy_domain: str = "",
+    proxy_workstation: str = "",
+    tls_verify: Any = True,
+) -> requests.Session:
+    """Build a `requests.Session` configured for the Apigee bearer token and,
+    optionally, an NTLMv2-authenticated forward proxy."""
+    session = requests.Session()
+    session.headers["Authorization"] = f"Bearer {token}"
+    session.verify = tls_verify
+
+    if not use_proxy:
+        return session
+
+    if not proxy_url:
+        raise ValueError("USE_PROXY is True but PROXY_URL is empty.")
+
+    try:
+        from requests_ntlm2 import HttpNtlmAdapter
+        from requests_ntlm2.core import NtlmCompatibility
+    except ImportError as e:
+        raise ImportError(
+            "NTLMv2 proxy support requires `requests-ntlm2`. "
+            "Install it with:  pip install requests-ntlm2"
+        ) from e
+
+    # NTLM expects DOMAIN\\username; if no domain, just username.
+    if proxy_domain:
+        ntlm_user = f"{proxy_domain}\\{proxy_username}"
+    else:
+        ntlm_user = proxy_username
+
+    adapter_kwargs: dict[str, Any] = {
+        "ntlm_username": ntlm_user,
+        "ntlm_password": proxy_password,
+        # 3 = NTLMv2 only (refuse to negotiate down to LM/NTLMv1)
+        "ntlm_compatibility": NtlmCompatibility.NTLMv2_DEFAULT,
+    }
+    if proxy_workstation:
+        adapter_kwargs["ntlm_strict_mode"] = False
+
+    # The same adapter handles both http:// and https:// targets; for https://
+    # the adapter performs CONNECT with NTLMv2 then tunnels TLS through.
+    session.mount("http://", HttpNtlmAdapter(**adapter_kwargs))
+    session.mount("https://", HttpNtlmAdapter(**adapter_kwargs))
+    session.proxies = {"http": proxy_url, "https": proxy_url}
+    return session
+
+
+# ============================================================================
+# Persistent bundle cache
+# ============================================================================
+
+class BundleCache:
+    """JSON-on-disk cache of parsed Apigee proxy bundles, keyed by
+    (proxy, revision). Tracks hit/miss counts so we can report on how much
+    work we skipped this run."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.bundles: dict[str, dict[str, Any]] = {}
+        self.hits = 0
+        self.misses = 0
+        self.previous_written_at: str | None = None
+        self._load()
+
+    @staticmethod
+    def _key(proxy: str, revision: str) -> str:
+        return f"{proxy}::{revision}"
+
+    def _load(self) -> None:
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            print(
+                f"[!] Cache at {self.path} is unreadable ({e}); starting fresh.",
+                file=sys.stderr,
+            )
+            return
+        if data.get("schema") != CACHE_SCHEMA_VERSION:
+            print(
+                f"[!] Cache schema {data.get('schema')!r} != expected "
+                f"{CACHE_SCHEMA_VERSION}; discarding.",
+                file=sys.stderr,
+            )
+            return
+        self.bundles = data.get("bundles") or {}
+        self.previous_written_at = data.get("written_at")
+
+    def get(self, proxy: str, revision: str) -> dict[str, Any] | None:
+        rec = self.bundles.get(self._key(proxy, revision))
+        if rec is not None:
+            self.hits += 1
+            return rec
+        self.misses += 1
+        return None
+
+    def put(self, proxy: str, revision: str, parsed: dict[str, Any]) -> None:
+        # Store the parsed dict as-is: proxy bundles and shared-flow bundles
+        # have different shapes, and both live in this cache (shared flows use
+        # the pseudo-proxy key "sharedflow::<name>").
+        record = dict(parsed)
+        record["_cached_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        record["_proxy"] = proxy
+        record["_revision"] = revision
+        self.bundles[self._key(proxy, revision)] = record
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema": CACHE_SCHEMA_VERSION,
+                    "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "bundles": self.bundles,
+                },
+                f,
+                indent=2,
+            )
+        os.replace(tmp, self.path)
+
+
+# ============================================================================
+# Apigee X client
+# ============================================================================
+
+class ApigeeClient:
+    def __init__(
+        self,
+        org: str,
+        session: requests.Session,
+        cache: BundleCache | None = None,
+        timeout: int = 60,
+    ):
+        self.org = org
+        self.session = session
+        self.cache = cache
+        self.timeout = timeout
+        self._product_cache: dict[str, dict[str, Any]] = {}
+        self._deployment_cache: dict[str, list[dict[str, Any]]] = {}
+        self._bundle_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._target_server_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._sf_deployment_cache: dict[str, list[dict[str, Any]]] = {}
+        self._sf_bundle_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _get(self, path: str, **kwargs) -> requests.Response:
+        url = f"{APIGEE_BASE}/{path.lstrip('/')}"
+        r = self.session.get(url, timeout=self.timeout, **kwargs)
+        r.raise_for_status()
+        return r
+
+    # --- Apps ---------------------------------------------------------------
+    def list_apps(self) -> list[dict[str, Any]]:
+        """Return all developer apps in the org as fully-expanded objects."""
+        apps: list[dict[str, Any]] = []
+        start_key: str | None = None
+        page_size = 100
+        while True:
+            params: dict[str, Any] = {"expand": "true", "rows": page_size}
+            if start_key:
+                params["startKey"] = start_key
+            r = self._get(f"organizations/{self.org}/apps", params=params)
+            data = r.json()
+            page = data.get("app") or data.get("apps") or []
+            if not page:
+                break
+            # Avoid double-counting the boundary app when paginating with startKey.
+            if start_key and page and page[0].get("appId") == start_key:
+                page = page[1:]
+            apps.extend(page)
+            if len(page) < page_size:
+                break
+            last_id = page[-1].get("appId")
+            if not last_id or last_id == start_key:
+                break
+            start_key = last_id
+        return apps
+
+    # --- API products -------------------------------------------------------
+    def get_api_product(self, name: str) -> dict[str, Any]:
+        if name not in self._product_cache:
+            r = self._get(f"organizations/{self.org}/apiproducts/{name}")
+            self._product_cache[name] = r.json()
+        return self._product_cache[name]
+
+    # --- Deployments --------------------------------------------------------
+    def get_proxy_deployments(self, proxy: str) -> list[dict[str, Any]]:
+        """Return [{environment, apiProxy, revision, ...}, ...] for one proxy."""
+        if proxy not in self._deployment_cache:
+            try:
+                r = self._get(f"organizations/{self.org}/apis/{proxy}/deployments")
+                self._deployment_cache[proxy] = r.json().get("deployments") or []
+            except requests.HTTPError as e:
+                if e.response is not None and e.response.status_code == 404:
+                    self._deployment_cache[proxy] = []
+                else:
+                    raise
+        return self._deployment_cache[proxy]
+
+    # --- Bundle -------------------------------------------------------------
+    def get_bundle(self, proxy: str, revision: str) -> dict[str, Any]:
+        """Return a parsed bundle for (proxy, revision). Order of preference:
+        in-memory cache → on-disk cache → live download + parse."""
+        key = (proxy, str(revision))
+        if key in self._bundle_cache:
+            return self._bundle_cache[key]
+
+        if self.cache is not None:
+            cached = self.cache.get(proxy, str(revision))
+            if cached is not None:
+                self._bundle_cache[key] = cached
+                return cached
+
+        try:
+            r = self._get(
+                f"organizations/{self.org}/apis/{proxy}/revisions/{revision}",
+                params={"format": "bundle"},
+            )
+            parsed = parse_bundle(r.content)
+        except Exception as e:
+            parsed = {
+                "error": str(e),
+                "proxy_endpoints": [],
+                "target_endpoints": [],
+                "policies": [],
+            }
+
+        # Only persist successful parses; don't poison the cache with errors.
+        if self.cache is not None and not parsed.get("error"):
+            self.cache.put(proxy, str(revision), parsed)
+        self._bundle_cache[key] = parsed
+        return parsed
+
+    # --- Target servers -----------------------------------------------------
+    def get_target_server(self, env: str, name: str) -> dict[str, Any]:
+        """Look up an environment-scoped target server. Cached in memory for
+        the duration of a run (target server configs change infrequently and
+        are cheap to refetch, so we don't persist them to disk)."""
+        key = (env, name)
+        if key in self._target_server_cache:
+            return self._target_server_cache[key]
+        try:
+            r = self._get(
+                f"organizations/{self.org}/environments/{env}/targetservers/{name}"
+            )
+            self._target_server_cache[key] = r.json()
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else "?"
+            self._target_server_cache[key] = {"error": f"HTTP {status}"}
+        except Exception as e:
+            self._target_server_cache[key] = {"error": str(e)}
+        return self._target_server_cache[key]
+
+    # --- All proxies in the org ----------------------------------------------
+    def list_proxies(self) -> list[str]:
+        """Names of ALL API proxies in the org (used to find proxies that are
+        not reachable through any developer app)."""
+        r = self._get(f"organizations/{self.org}/apis")
+        data = r.json() or {}
+        out: list[str] = []
+        for p in data.get("proxies") or []:
+            if isinstance(p, str):
+                out.append(p)
+            elif isinstance(p, dict) and p.get("name"):
+                out.append(p["name"])
+        return sorted(set(out))
+
+    # --- Shared flows ---------------------------------------------------------
+    def get_sharedflow_deployments(self, name: str) -> list[dict[str, Any]]:
+        """[{environment, revision, ...}, ...] for one shared flow."""
+        if name not in self._sf_deployment_cache:
+            try:
+                r = self._get(
+                    f"organizations/{self.org}/sharedflows/{name}/deployments"
+                )
+                self._sf_deployment_cache[name] = r.json().get("deployments") or []
+            except requests.HTTPError as e:
+                if e.response is not None and e.response.status_code == 404:
+                    self._sf_deployment_cache[name] = []
+                else:
+                    raise
+        return self._sf_deployment_cache[name]
+
+    def get_sharedflow_bundle(self, name: str, revision: str) -> dict[str, Any]:
+        """Parsed shared-flow bundle for (name, revision). Cached like proxy
+        bundles (revisions are immutable) under the pseudo-proxy key
+        'sharedflow::<name>' so the two namespaces can't collide."""
+        cache_proxy = f"sharedflow::{name}"
+        key = (cache_proxy, str(revision))
+        if key in self._sf_bundle_cache:
+            return self._sf_bundle_cache[key]
+
+        if self.cache is not None:
+            cached = self.cache.get(cache_proxy, str(revision))
+            if cached is not None:
+                self._sf_bundle_cache[key] = cached
+                return cached
+
+        try:
+            r = self._get(
+                f"organizations/{self.org}/sharedflows/{name}/revisions/{revision}",
+                params={"format": "bundle"},
+            )
+            parsed = parse_sharedflow_bundle(r.content)
+        except Exception as e:
+            parsed = {"error": str(e), "flows": [], "policies": []}
+
+        if self.cache is not None and not parsed.get("error"):
+            self.cache.put(cache_proxy, str(revision), parsed)
+        self._sf_bundle_cache[key] = parsed
+        return parsed
+
+
+# ============================================================================
+# Bundle parsing
+# ============================================================================
+
+def target_server_to_url(ts: dict[str, Any], lb_path: str = "") -> str:
+    """Convert a target-server API response (+ optional LoadBalancer/Path) to a
+    full backend URL. Apigee X target servers expose: host, port, protocol
+    (HTTP/HTTP2/GRPC_TARGET/…), isEnabled, and sSLInfo.enabled. TLS comes from
+    sSLInfo, NOT from `protocol`."""
+    host = (ts.get("host") or "").strip()
+    if not host:
+        return ""
+
+    ssl_info = ts.get("sSLInfo") or ts.get("sslInfo") or {}
+    ssl_enabled = ssl_info.get("enabled")
+    if isinstance(ssl_enabled, str):
+        is_ssl = ssl_enabled.strip().lower() == "true"
+    else:
+        is_ssl = bool(ssl_enabled)
+
+    scheme = "https" if is_ssl else "http"
+    default_port = 443 if is_ssl else 80
+
+    port_raw = ts.get("port")
+    try:
+        port_int = int(port_raw) if port_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        port_int = None
+
+    netloc = host if (port_int is None or port_int == default_port) else f"{host}:{port_int}"
+
+    suffix = (lb_path or "").strip()
+    if suffix and not suffix.startswith("/"):
+        suffix = "/" + suffix
+
+    return f"{scheme}://{netloc}{suffix}"
+
+
+def _local(tag: str) -> str:
+    """Strip any XML namespace from a tag name."""
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _step_names(parent: ET.Element | None) -> list[str]:
+    """Collect <Step><Name>…</Name></Step> values under `parent`."""
+    if parent is None:
+        return []
+    names: list[str] = []
+    for step in parent.findall(".//Step"):
+        n = step.findtext("Name", default="")
+        if n and n.strip():
+            names.append(n.strip())
+    return names
+
+
+# Extract HTTP verbs / path patterns from Apigee flow condition strings such as
+#   (proxy.pathsuffix MatchesPath "/get/columns") and (request.verb = "GET")
+_COND_VERB_RE = re.compile(
+    r'request\.verb\s*(?:==|=|Equals|equals)\s*"([A-Za-z]+)"'
+)
+_COND_PATH_RE = re.compile(
+    r'(?:proxy\.pathsuffix|request\.path)\s*'
+    r'(?:MatchesPath|LikePath|Matches|JavaRegex|==|=|Equals|equals|StartsWith)\s*'
+    r'"([^"]+)"'
+)
+
+
+def parse_flow_condition(cond: str) -> tuple[list[str], list[str]]:
+    """Return (verbs, path_patterns) referenced by a flow condition. Negated
+    comparisons (!=) are naturally skipped because '!' breaks the operator
+    match. Unparseable conditions simply yield empty lists."""
+    if not cond:
+        return [], []
+    verbs: list[str] = []
+    for m in _COND_VERB_RE.finditer(cond):
+        v = m.group(1).upper()
+        if v not in verbs:
+            verbs.append(v)
+    paths: list[str] = []
+    for m in _COND_PATH_RE.finditer(cond):
+        p = m.group(1).strip()
+        if p and p not in paths:
+            paths.append(p)
+    return verbs, paths
+
+
+def _parse_proxy_endpoint(root: ET.Element) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "name": root.attrib.get("name", ""),
+        "base_path": "",
+        "virtual_hosts": [],
+        "route_rules": [],
+        "preflow_request": [],
+        "preflow_response": [],
+        "postflow_request": [],
+        "postflow_response": [],
+        "flows": [],
+        "fault_rules": [],
+        "default_fault_rule": [],
+    }
+    http = root.find("HTTPProxyConnection")
+    if http is not None:
+        info["base_path"] = (http.findtext("BasePath") or "").strip()
+        info["virtual_hosts"] = [
+            (vh.text or "").strip() for vh in http.findall("VirtualHost")
+        ]
+    for rr in root.findall("RouteRule"):
+        info["route_rules"].append({
+            "name": rr.attrib.get("name", ""),
+            "target_endpoint": (rr.findtext("TargetEndpoint") or "").strip(),
+            "condition": (rr.findtext("Condition") or "").strip(),
+            "url": (rr.findtext("URL") or "").strip(),
+        })
+    pre = root.find("PreFlow")
+    if pre is not None:
+        info["preflow_request"] = _step_names(pre.find("Request"))
+        info["preflow_response"] = _step_names(pre.find("Response"))
+    post = root.find("PostFlow")
+    if post is not None:
+        info["postflow_request"] = _step_names(post.find("Request"))
+        info["postflow_response"] = _step_names(post.find("Response"))
+    flows = root.find("Flows")
+    if flows is not None:
+        for f in flows.findall("Flow"):
+            cond = (f.findtext("Condition") or "").strip()
+            verbs, paths = parse_flow_condition(cond)
+            info["flows"].append({
+                "name": f.attrib.get("name", ""),
+                "condition": cond,
+                "verbs": verbs,
+                "paths": paths,
+                "request_steps": _step_names(f.find("Request")),
+                "response_steps": _step_names(f.find("Response")),
+            })
+    for fr in root.findall(".//FaultRule"):
+        info["fault_rules"].append({
+            "name": fr.attrib.get("name", ""),
+            "steps": _step_names(fr),
+        })
+    info["default_fault_rule"] = _step_names(root.find("DefaultFaultRule"))
+    return info
+
+
+def _parse_target_endpoint(root: ET.Element) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "name": root.attrib.get("name", ""),
+        "url": "",
+        "load_balancer_servers": [],
+        "load_balancer_path": "",
+        # None  = bundle does not carry an <SSLInfo> element (typical when
+        #         using <LoadBalancer> with target servers — the real TLS
+        #         answer lives on the target server resource we fetch via API)
+        # True  = bundle says SSL is enabled
+        # False = bundle says SSL is disabled
+        "ssl_enabled": None,
+        "preflow_request": [],
+        "preflow_response": [],
+        "postflow_request": [],
+        "postflow_response": [],
+        "flows": [],
+        "fault_rules": [],
+    }
+    http = root.find("HTTPTargetConnection")
+    if http is not None:
+        url_el = http.find("URL")
+        if url_el is not None and url_el.text:
+            info["url"] = url_el.text.strip()
+        lb = http.find("LoadBalancer")
+        if lb is not None:
+            for s in lb.findall("Server"):
+                info["load_balancer_servers"].append(s.attrib.get("name", ""))
+        # <Path> can sit either inside <HTTPTargetConnection> or inside <LoadBalancer>
+        path_el = http.find("Path")
+        if path_el is None and lb is not None:
+            path_el = lb.find("Path")
+        if path_el is not None and path_el.text:
+            info["load_balancer_path"] = path_el.text.strip()
+        ssl = http.find("SSLInfo")
+        if ssl is not None:
+            info["ssl_enabled"] = (
+                (ssl.findtext("Enabled") or "").strip().lower() == "true"
+            )
+    pre = root.find("PreFlow")
+    if pre is not None:
+        info["preflow_request"] = _step_names(pre.find("Request"))
+        info["preflow_response"] = _step_names(pre.find("Response"))
+    post = root.find("PostFlow")
+    if post is not None:
+        info["postflow_request"] = _step_names(post.find("Request"))
+        info["postflow_response"] = _step_names(post.find("Response"))
+    flows = root.find("Flows")
+    if flows is not None:
+        for f in flows.findall("Flow"):
+            info["flows"].append({
+                "name": f.attrib.get("name", ""),
+                "condition": (f.findtext("Condition") or "").strip(),
+                "request_steps": _step_names(f.find("Request")),
+                "response_steps": _step_names(f.find("Response")),
+            })
+    for fr in root.findall(".//FaultRule"):
+        info["fault_rules"].append({
+            "name": fr.attrib.get("name", ""),
+            "steps": _step_names(fr),
+        })
+    return info
+
+
+def parse_bundle(zip_bytes: bytes) -> dict[str, Any]:
+    """Parse an Apigee proxy bundle (.zip) into structured data."""
+    result: dict[str, Any] = {
+        "proxy_endpoints": [],
+        "target_endpoints": [],
+        "policies": [],
+    }
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for entry in zf.namelist():
+            if entry.endswith("/") or not entry.endswith(".xml"):
+                continue
+            try:
+                content = zf.read(entry)
+                root = ET.fromstring(content)
+            except (ET.ParseError, KeyError):
+                continue
+            tag = _local(root.tag)
+            lower = entry.lower()
+            if "/proxies/" in lower and tag == "ProxyEndpoint":
+                result["proxy_endpoints"].append(_parse_proxy_endpoint(root))
+            elif "/targets/" in lower and tag == "TargetEndpoint":
+                result["target_endpoints"].append(_parse_target_endpoint(root))
+            elif "/policies/" in lower:
+                result["policies"].append(_policy_record(entry, root, content, tag))
+    return result
+
+
+_POLICY_XML_CAP = 100_000  # chars; keeps the HTML/cache size sane
+
+
+def _policy_record(entry: str, root: ET.Element, content: bytes, tag: str) -> dict[str, Any]:
+    """Build the policy dict shared by proxy and shared-flow bundles: name,
+    type, raw XML (for the click-to-view modal) and — for FlowCallout — the
+    referenced shared flow."""
+    text = content.decode("utf-8", errors="replace")
+    if len(text) > _POLICY_XML_CAP:
+        text = text[:_POLICY_XML_CAP] + "\n<!-- truncated -->"
+    pol: dict[str, Any] = {
+        "file": entry.split("/")[-1],
+        "name": root.attrib.get("name", "") or entry.split("/")[-1].rsplit(".", 1)[0],
+        "type": tag,
+        "content": text,
+    }
+    if tag == "FlowCallout":
+        sf = (root.findtext("SharedFlowBundle") or "").strip()
+        if sf:
+            pol["sharedflow"] = sf
+    return pol
+
+
+def parse_sharedflow_bundle(zip_bytes: bytes) -> dict[str, Any]:
+    """Parse an Apigee shared-flow bundle (.zip): the ordered steps of each
+    <SharedFlow> plus every policy (with XML content, like proxy bundles)."""
+    result: dict[str, Any] = {"flows": [], "policies": []}
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for entry in zf.namelist():
+            if entry.endswith("/") or not entry.endswith(".xml"):
+                continue
+            try:
+                content = zf.read(entry)
+                root = ET.fromstring(content)
+            except (ET.ParseError, KeyError):
+                continue
+            tag = _local(root.tag)
+            lower = entry.lower()
+            if "/sharedflows/" in lower and tag == "SharedFlow":
+                steps = [
+                    (s.findtext("Name") or "").strip()
+                    for s in root.findall(".//Step")
+                    if (s.findtext("Name") or "").strip()
+                ]
+                result["flows"].append({
+                    "name": root.attrib.get("name", "")
+                            or entry.split("/")[-1].rsplit(".", 1)[0],
+                    "steps": steps,
+                })
+            elif "/policies/" in lower:
+                result["policies"].append(_policy_record(entry, root, content, tag))
+    return result
+
+
+# ============================================================================
+# HTML rendering
+# ============================================================================
+
+def esc(x: Any) -> str:
+    return html.escape("" if x is None else str(x))
+
+
+GCP_CONSOLE_BASE = "https://console.cloud.google.com/apigee"
+
+
+def gcp_proxy_url(project: str, proxy: str) -> str:
+    """Deep link to the proxy's overview page in the Cloud Console."""
+    if not project or not proxy:
+        return ""
+    from urllib.parse import quote
+    return f"{GCP_CONSOLE_BASE}/proxies/{quote(proxy, safe='')}/overview?project={quote(project, safe='')}"
+
+
+def gcp_proxy_revision_url(project: str, proxy: str, revision: str) -> str:
+    """Deep link to a specific revision in the Develop view."""
+    if not project or not proxy or not revision:
+        return ""
+    from urllib.parse import quote
+    return (
+        f"{GCP_CONSOLE_BASE}/proxies/{quote(proxy, safe='')}/develop/"
+        f"{quote(str(revision), safe='')}?project={quote(project, safe='')}"
+    )
+
+
+def gcp_app_url(project: str, app_id: str) -> str:
+    """Deep link to the developer app's detail page."""
+    if not project or not app_id:
+        return ""
+    from urllib.parse import quote
+    return f"{GCP_CONSOLE_BASE}/apps/{quote(app_id, safe='')}?project={quote(project, safe='')}"
+
+
+def section(level: int, title_html: str, body_html: str, css_class: str = "",
+            el_id: str = "") -> str:
+    """Render a collapsible <details> section with the title in <hN>. Every
+    section in the report starts closed; the toolbar at the top of the page
+    can expand or collapse them all at once."""
+    cls = f' class="{css_class}"' if css_class else ""
+    eid = f' id="{esc(el_id)}"' if el_id else ""
+    return (
+        f'<details{cls}{eid}>'
+        f'<summary><h{level}>{title_html}</h{level}></summary>'
+        f'<div class="section-body">{body_html}</div>'
+        f'</details>'
+    )
+
+
+class RenderContext:
+    """Accumulates cross-cutting artifacts while rendering the report:
+    - policy_registry: pkey → {name, type, xml}, embedded as JSON and shown
+      in the click-to-view policy modal;
+    - api_index: one entry per (endpoint path × deployment), embedded as JSON
+      and consumed by the best-match API search;
+    - unique DOM ids for deployment sections so search results can deep-link."""
+
+    def __init__(self) -> None:
+        self.policy_registry: dict[str, dict[str, str]] = {}
+        self.api_index: list[dict[str, Any]] = []
+        self._pid = 0
+        self._dep = 0
+
+    def register_policy(self, name: str, ptype: str, xml: str) -> str:
+        self._pid += 1
+        key = f"p{self._pid}"
+        self.policy_registry[key] = {
+            "name": name or "", "type": ptype or "", "xml": xml or "",
+        }
+        return key
+
+    def new_dep_id(self) -> str:
+        self._dep += 1
+        return f"dep-{self._dep}"
+
+
+def policy_key_map(ctx: "RenderContext | None",
+                   policies: list[dict[str, Any]] | None) -> dict[str, str]:
+    """Register every content-bearing policy of a bundle in the context and
+    return {policy name → pkey}; steps rendered with this map become
+    clickable pills that open the policy-XML modal."""
+    name2key: dict[str, str] = {}
+    if ctx is None:
+        return name2key
+    for p in policies or []:
+        nm = p.get("name") or p.get("file") or ""
+        if nm and nm not in name2key and p.get("content"):
+            name2key[nm] = ctx.register_policy(nm, p.get("type", ""), p["content"])
+    return name2key
+
+
+def render_policy_pill(name: str, name2key: dict[str, str] | None = None) -> str:
+    key = (name2key or {}).get(name)
+    if key:
+        return (f'<span class="pill clickable" data-pkey="{esc(key)}" '
+                f'title="Click to view policy XML">{esc(name)}</span>')
+    return f'<span class="pill">{esc(name)}</span>'
+
+
+def render_steps(steps: list[str], name2key: dict[str, str] | None = None) -> str:
+    if not steps:
+        return '<span class="muted">(none)</span>'
+    return " ".join(render_policy_pill(s, name2key) for s in steps)
+
+
+def render_verbs(verbs: list[str]) -> str:
+    """HTTP method badges; empty list renders the neutral ANY badge."""
+    if not verbs:
+        return '<span class="method m-any">ANY</span>'
+    return " ".join(
+        f'<span class="method m-{esc(v.lower())}">{esc(v)}</span>' for v in verbs
+    )
+
+
+def join_base_and_suffix(base: str, suffix: str) -> str:
+    """'/api/test' + '/get/columns' → '/api/test/get/columns'."""
+    base = (base or "").strip()
+    suffix = (suffix or "").strip()
+    if not suffix or suffix == "/":
+        return base or "/"
+    if not base or base == "/":
+        return suffix if suffix.startswith("/") else "/" + suffix
+    return base.rstrip("/") + "/" + suffix.lstrip("/")
+
+
+def register_api_index(
+    ctx: RenderContext,
+    bundle: dict[str, Any],
+    proxy: str,
+    env: str,
+    revision: str,
+    dom_id: str,
+    app_name: str = "",
+    product_name: str = "",
+) -> None:
+    """Add one api_index entry per endpoint of this deployment: the base path
+    itself, plus base+suffix for every conditional flow (with its verbs)."""
+    for pe in bundle.get("proxy_endpoints", []) or []:
+        base = pe.get("base_path") or "/"
+        common = {
+            "proxy": proxy, "env": env, "rev": revision, "id": dom_id,
+            "app": app_name or "", "product": product_name or "",
+        }
+        ctx.api_index.append(
+            {"path": base, "verbs": [], "flow": "(base path)", **common}
+        )
+        for f in pe.get("flows", []) or []:
+            verbs = f.get("verbs") or []
+            paths = f.get("paths") or []
+            if paths:
+                for p in paths:
+                    ctx.api_index.append({
+                        "path": join_base_and_suffix(base, p),
+                        "verbs": verbs, "flow": f.get("name", ""), **common,
+                    })
+            elif verbs:
+                # Verb-only condition: applies to any path under the base.
+                ctx.api_index.append({
+                    "path": base, "verbs": verbs,
+                    "flow": f.get("name", ""), **common,
+                })
+
+
+def _json_script(obj: Any, el_id: str) -> str:
+    """Embed `obj` as a JSON island. '</' is escaped so no policy XML can
+    terminate the <script> tag early."""
+    payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    payload = payload.replace("</", "<\\/")
+    return (f'<script type="application/json" id="{esc(el_id)}">'
+            f'{payload}</script>')
+
+
+def _render_flow_table(rows_html: list[str]) -> str:
+    return (
+        '<table class="flows">'
+        '<tr><th>Phase</th><th>Direction</th><th>Steps</th></tr>'
+        + "".join(rows_html)
+        + "</table>"
+    )
+
+
+def render_bundle(
+    bundle: dict[str, Any],
+    resolved_targets: dict[str, list[dict[str, Any]]] | None = None,
+    ctx: RenderContext | None = None,
+) -> str:
+    if bundle.get("error"):
+        return f'<div class="error">Bundle unavailable: {esc(bundle["error"])}</div>'
+    resolved_targets = resolved_targets or {}
+    name2key = policy_key_map(ctx, bundle.get("policies"))
+
+    out: list[str] = []
+
+    # Proxy endpoints (base path, route rules, applied policies)
+    for pe in bundle.get("proxy_endpoints", []):
+        pe_body: list[str] = ['<table class="kv">']
+        pe_body.append(
+            f'<tr><th>Base Path</th><td><code>{esc(pe["base_path"] or "—")}</code></td></tr>'
+        )
+        if pe["virtual_hosts"]:
+            pe_body.append(
+                f'<tr><th>Virtual Hosts</th><td>{esc(", ".join(pe["virtual_hosts"]))}</td></tr>'
+            )
+        if pe["route_rules"]:
+            rrs = []
+            for rr in pe["route_rules"]:
+                bits = [f'name=<code>{esc(rr["name"])}</code>']
+                if rr["target_endpoint"]:
+                    bits.append(f'target=<code>{esc(rr["target_endpoint"])}</code>')
+                if rr["url"]:
+                    bits.append(f'url=<code>{esc(rr["url"])}</code>')
+                if rr["condition"]:
+                    bits.append(f'when=<code>{esc(rr["condition"])}</code>')
+                rrs.append(" — ".join(bits))
+            pe_body.append(f'<tr><th>Route Rules</th><td>{"<br>".join(rrs)}</td></tr>')
+        pe_body.append("</table>")
+
+        # Endpoint operations: HTTP method(s) + full path per conditional flow.
+        base = pe["base_path"] or "/"
+        ep_rows = [
+            '<div class="tbl-caption">Endpoints (methods &amp; paths)</div>',
+            '<table class="flows"><tr><th>Methods</th><th>Path</th><th>Flow</th></tr>',
+            f'<tr><td>{render_verbs([])}</td>'
+            f'<td><code>{esc(base)}</code> <span class="muted">(base path)</span></td>'
+            f'<td><span class="muted">—</span></td></tr>',
+        ]
+        for f in pe["flows"]:
+            verbs = f.get("verbs") or []
+            paths = f.get("paths") or []
+            if not verbs and not paths:
+                continue
+            for p in (paths or [""]):
+                full = join_base_and_suffix(base, p) if p else base
+                note = "" if p else ' <span class="muted">(any path)</span>'
+                ep_rows.append(
+                    f'<tr><td>{render_verbs(verbs)}</td>'
+                    f'<td><code>{esc(full)}</code>{note}</td>'
+                    f'<td>{esc(f["name"])}</td></tr>'
+                )
+        ep_rows.append("</table>")
+        pe_body.append("".join(ep_rows))
+
+        rows: list[str] = []
+        rows.append(f'<tr><td>PreFlow</td><td>Request</td><td>{render_steps(pe["preflow_request"], name2key)}</td></tr>')
+        rows.append(f'<tr><td>PreFlow</td><td>Response</td><td>{render_steps(pe["preflow_response"], name2key)}</td></tr>')
+        for f in pe["flows"]:
+            label = f'Flow: <code>{esc(f["name"])}</code>'
+            if f.get("verbs"):
+                label += " " + render_verbs(f["verbs"])
+            if f["condition"]:
+                label += f' <span class="muted">[{esc(f["condition"])}]</span>'
+            rows.append(f'<tr><td>{label}</td><td>Request</td><td>{render_steps(f["request_steps"], name2key)}</td></tr>')
+            rows.append(f'<tr><td>{label}</td><td>Response</td><td>{render_steps(f["response_steps"], name2key)}</td></tr>')
+        rows.append(f'<tr><td>PostFlow</td><td>Request</td><td>{render_steps(pe["postflow_request"], name2key)}</td></tr>')
+        rows.append(f'<tr><td>PostFlow</td><td>Response</td><td>{render_steps(pe["postflow_response"], name2key)}</td></tr>')
+        if pe["default_fault_rule"]:
+            rows.append(f'<tr><td>DefaultFaultRule</td><td>—</td><td>{render_steps(pe["default_fault_rule"], name2key)}</td></tr>')
+        for fr in pe["fault_rules"]:
+            rows.append(
+                f'<tr><td>FaultRule: <code>{esc(fr["name"])}</code></td>'
+                f'<td>—</td><td>{render_steps(fr["steps"], name2key)}</td></tr>'
+            )
+        pe_body.append(section(6, "Applied policies (flows)", _render_flow_table(rows)))
+
+        out.append(section(
+            5,
+            f'ProxyEndpoint: <code>{esc(pe["name"])}</code>',
+            "".join(pe_body),
+            css_class="subcard",
+        ))
+
+    # Target endpoints (target URL / server / path)
+    for te in bundle.get("target_endpoints", []):
+        te_body: list[str] = []
+        # Decide the effective TLS state. When target servers are in use the
+        # bundle usually has no <SSLInfo>, so we fall back to the resolved
+        # target server's `ssl_enabled`. With an explicit <URL>, derive it
+        # from the URL scheme. Otherwise use whatever the bundle declared.
+        resolved_for_te = {
+            s["name"]: s for s in resolved_targets.get(te["name"], [])
+        }
+        valid_resolved = [s for s in resolved_for_te.values() if not s.get("error")]
+
+        if valid_resolved:
+            ssl_states = {bool(s.get("ssl_enabled")) for s in valid_resolved}
+            if len(ssl_states) == 1:
+                effective_ssl = next(iter(ssl_states))
+                ssl_note = " <span class='muted'>(from target server)</span>"
+            else:
+                effective_ssl = None  # mixed; show per-server instead
+                ssl_note = ""
+        elif te["url"]:
+            effective_ssl = te["url"].lower().startswith("https://")
+            ssl_note = " <span class='muted'>(from target URL)</span>"
+        else:
+            effective_ssl = te["ssl_enabled"]  # may be None
+            ssl_note = ""
+
+        te_body.append('<table class="kv">')
+        if te["url"]:
+            te_body.append(f'<tr><th>Target URL</th><td><code>{esc(te["url"])}</code></td></tr>')
+        if te["load_balancer_servers"]:
+            server_rows = []
+            for srv_name in te["load_balancer_servers"]:
+                info = resolved_for_te.get(srv_name)
+                if info is None:
+                    server_rows.append(
+                        f'<code>{esc(srv_name)}</code> '
+                        f'<span class="muted">(not resolved)</span>'
+                    )
+                elif info.get("error"):
+                    server_rows.append(
+                        f'<code>{esc(srv_name)}</code> → '
+                        f'<span class="muted">({esc(info["error"])})</span>'
+                    )
+                else:
+                    disabled = (
+                        ' <span class="muted">(disabled)</span>'
+                        if not info.get("enabled", True) else ""
+                    )
+                    server_rows.append(
+                        f'<code>{esc(srv_name)}</code> → '
+                        f'<code>{esc(info["url"])}</code>{disabled}'
+                    )
+            te_body.append(
+                f'<tr><th>Target Servers</th><td>{"<br>".join(server_rows)}</td></tr>'
+            )
+
+        # Only show the LoadBalancer Path row when it isn't already encoded
+        # in the resolved URLs (i.e. when nothing resolved, or there are no
+        # target servers but the path still appeared in the bundle).
+        all_servers_resolved = bool(te["load_balancer_servers"]) and \
+            len(valid_resolved) == len(te["load_balancer_servers"])
+        if te["load_balancer_path"] and not all_servers_resolved:
+            te_body.append(
+                f'<tr><th>LoadBalancer Path</th>'
+                f'<td><code>{esc(te["load_balancer_path"])}</code></td></tr>'
+            )
+
+        # SSL row: only when we actually know.
+        if effective_ssl is not None:
+            te_body.append(
+                f'<tr><th>SSL Enabled</th>'
+                f'<td>{"yes" if effective_ssl else "no"}{ssl_note}</td></tr>'
+            )
+        te_body.append("</table>")
+
+        if te["flows"] or te["preflow_request"] or te["preflow_response"] \
+                or te["postflow_request"] or te["postflow_response"]:
+            rows = []
+            rows.append(f'<tr><td>PreFlow</td><td>Request</td><td>{render_steps(te["preflow_request"], name2key)}</td></tr>')
+            rows.append(f'<tr><td>PreFlow</td><td>Response</td><td>{render_steps(te["preflow_response"], name2key)}</td></tr>')
+            for f in te["flows"]:
+                label = f'Flow: <code>{esc(f["name"])}</code>'
+                if f["condition"]:
+                    label += f' <span class="muted">[{esc(f["condition"])}]</span>'
+                rows.append(f'<tr><td>{label}</td><td>Request</td><td>{render_steps(f["request_steps"], name2key)}</td></tr>')
+                rows.append(f'<tr><td>{label}</td><td>Response</td><td>{render_steps(f["response_steps"], name2key)}</td></tr>')
+            rows.append(f'<tr><td>PostFlow</td><td>Request</td><td>{render_steps(te["postflow_request"], name2key)}</td></tr>')
+            rows.append(f'<tr><td>PostFlow</td><td>Response</td><td>{render_steps(te["postflow_response"], name2key)}</td></tr>')
+            te_body.append(section(6, "Applied policies (target flows)", _render_flow_table(rows)))
+
+        out.append(section(
+            5,
+            f'TargetEndpoint: <code>{esc(te["name"])}</code>',
+            "".join(te_body),
+            css_class="subcard",
+        ))
+
+    # Full policy inventory — pills are clickable (policy-XML modal), and
+    # FlowCallout entries show which shared flow they invoke.
+    if bundle.get("policies"):
+        sf_by_name = {
+            (p.get("name") or p.get("file")): p["sharedflow"]
+            for p in bundle["policies"] if p.get("sharedflow")
+        }
+        by_type: dict[str, list[str]] = defaultdict(list)
+        for p in bundle["policies"]:
+            by_type[p["type"]].append(p.get("name") or p.get("file"))
+        inv_rows = ['<table class="kv">']
+        for t in sorted(by_type):
+            cells = []
+            for n in sorted(set(by_type[t])):
+                cell = render_policy_pill(n, name2key)
+                if sf_by_name.get(n):
+                    cell += (f' <span class="muted">→ shared flow '
+                             f'<code>{esc(sf_by_name[n])}</code></span>')
+                cells.append(cell)
+            inv_rows.append(f"<tr><th>{esc(t)}</th><td>{' '.join(cells)}</td></tr>")
+        inv_rows.append("</table>")
+        out.append(section(
+            5,
+            f'All policies in bundle ({len(bundle["policies"])}) '
+            f'<span class="muted">· click a policy to view its XML</span>',
+            "".join(inv_rows),
+        ))
+
+    return "\n".join(out)
+
+
+def render_shared_flows(sf_map: dict[str, dict[str, Any]] | None,
+                        ctx: RenderContext | None) -> str:
+    """Render every shared flow used by a deployment: its ordered steps,
+    its policies (clickable), and any shared flows *it* calls (recursive)."""
+    if not sf_map:
+        return ""
+    blocks: list[str] = []
+    for name in sorted(sf_map):
+        info = sf_map[name] or {}
+        title = f'Shared flow: <code>{esc(name)}</code>'
+        if info.get("revision"):
+            title += f' <span class="muted">· revision {esc(info["revision"])}</span>'
+
+        if info.get("error") and not info.get("bundle"):
+            blocks.append(section(
+                5, title,
+                f'<div class="error">Shared flow unavailable: {esc(info["error"])}</div>',
+                css_class="sharedflow subcard",
+            ))
+            continue
+
+        bundle = info.get("bundle") or {}
+        body_parts: list[str] = []
+        if bundle.get("error"):
+            body_parts.append(
+                f'<div class="error">Bundle unavailable: {esc(bundle["error"])}</div>'
+            )
+        name2key = policy_key_map(ctx, bundle.get("policies"))
+
+        for fl in bundle.get("flows", []) or []:
+            body_parts.append(
+                f'<div class="tbl-caption">Steps '
+                f'({esc(fl.get("name") or "default")})</div>'
+                f'<div>{render_steps(fl.get("steps") or [], name2key)}</div>'
+            )
+
+        pols = bundle.get("policies") or []
+        if pols:
+            sf_by_name = {
+                (p.get("name") or p.get("file")): p["sharedflow"]
+                for p in pols if p.get("sharedflow")
+            }
+            by_type: dict[str, list[str]] = defaultdict(list)
+            for p in pols:
+                by_type[p["type"]].append(p.get("name") or p.get("file"))
+            inv = ['<table class="kv">']
+            for t in sorted(by_type):
+                cells = []
+                for n in sorted(set(by_type[t])):
+                    cell = render_policy_pill(n, name2key)
+                    if sf_by_name.get(n):
+                        cell += (f' <span class="muted">→ shared flow '
+                                 f'<code>{esc(sf_by_name[n])}</code></span>')
+                    cells.append(cell)
+                inv.append(f"<tr><th>{esc(t)}</th><td>{' '.join(cells)}</td></tr>")
+            inv.append("</table>")
+            body_parts.append(section(
+                6, f"Policies in shared flow ({len(pols)})", "".join(inv)
+            ))
+
+        nested_html = render_shared_flows(info.get("nested") or {}, ctx)
+        if nested_html:
+            body_parts.append(nested_html)
+
+        blocks.append(section(
+            5, title, "".join(body_parts), css_class="sharedflow subcard"
+        ))
+    return "\n".join(blocks)
+
+
+def render_proxy_block(
+    proxy_block: dict[str, Any],
+    ctx: RenderContext,
+    gcp_project: str,
+    app_name: str = "",
+    product_name: str = "",
+) -> str:
+    """One proxy with all its deployments — used both under products and in
+    the 'not associated with any app' section. Registers each deployment in
+    the API index so best-match search results can deep-link to it."""
+    proxy_name = proxy_block["proxy"]
+    deployments = proxy_block.get("deployments", [])
+    proxy_inner: list[str] = []
+
+    proxy_overview = gcp_proxy_url(gcp_project, proxy_name)
+    if proxy_overview:
+        proxy_inner.append(
+            f"<div class='console-link'>"
+            f"<a href='{esc(proxy_overview)}' target='_blank' rel='noopener'>"
+            f"Open <code>{esc(proxy_name)}</code> in Cloud Console ↗"
+            f"</a></div>"
+        )
+    if proxy_block.get("error"):
+        proxy_inner.append(
+            f"<div class='error'>Could not inspect proxy: "
+            f"{esc(proxy_block['error'])}</div>"
+        )
+    if not deployments:
+        proxy_inner.append(
+            "<div class='muted'>Not deployed in any environment.</div>"
+        )
+
+    for dep in deployments:
+        dep_uid = ctx.new_dep_id()
+        dep_parts = [render_bundle(dep["bundle"], dep.get("resolved_targets"), ctx)]
+
+        shared_flows = dep.get("shared_flows") or {}
+        sf_html = render_shared_flows(shared_flows, ctx)
+        if sf_html:
+            dep_parts.append(section(
+                5,
+                f"Shared flows used ({len(shared_flows)})",
+                sf_html,
+            ))
+
+        register_api_index(
+            ctx, dep["bundle"], proxy_name, dep["environment"],
+            dep["revision"], dep_uid, app_name, product_name,
+        )
+
+        rev_url = gcp_proxy_revision_url(gcp_project, proxy_name, dep["revision"])
+        rev_link = (
+            f" <a class='console-inline' href='{esc(rev_url)}' "
+            f"target='_blank' rel='noopener'>Open revision in Cloud Console ↗</a>"
+            if rev_url else ""
+        )
+        dep_title = (
+            f"<span class='env-tag'>{esc(dep['environment'])}</span>"
+            f"revision <code>{esc(dep['revision'])}</code>"
+            + rev_link
+        )
+        proxy_inner.append(section(5, dep_title, "".join(dep_parts), el_id=dep_uid))
+
+    return section(
+        4,
+        f"Proxy: <code>{esc(proxy_name)}</code> "
+        f"<span class='muted'>· {len(deployments)} deployment(s)</span>",
+        "".join(proxy_inner),
+        css_class="proxy",
+    )
+
+
+CSS = """
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+     margin:0;padding:24px;background:#f5f7fa;color:#1f2937;line-height:1.5}
+h1{margin:0 0 4px;font-size:22px}
+.meta{color:#6b7280;font-size:13px;margin-bottom:14px}
+.controls{margin:0 0 14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;
+          position:sticky;top:0;z-index:60;background:rgba(245,247,250,.97);
+          padding:10px 0;border-bottom:1px solid #e5e7eb}
+.controls button{font-size:12px;padding:6px 12px;border:1px solid #d1d5db;
+                 background:#fff;border-radius:6px;cursor:pointer;color:#374151}
+.controls button:hover{background:#f3f4f6}
+.controls .sep{width:1px;height:22px;background:#d1d5db;margin:0 4px}
+#search-input{font-size:13px;padding:6px 10px;border:1px solid #d1d5db;
+              border-radius:6px;min-width:300px;flex:1;max-width:520px}
+#search-status{font-size:12px;white-space:nowrap}
+
+/* Every section header is wrapped in <details><summary><hN>…</hN></summary>… so
+   the document is a tree of collapsibles, all closed by default. */
+details{margin:6px 0}
+details > summary{cursor:pointer;list-style:none;user-select:none;
+                  padding:6px 10px;border-radius:5px}
+details > summary::-webkit-details-marker{display:none}
+details > summary::before{content:'▸';display:inline-block;width:14px;
+                          color:#9ca3af;font-size:11px;transition:transform .1s}
+details[open] > summary::before{content:'▾'}
+details > summary > h2,
+details > summary > h3,
+details > summary > h4,
+details > summary > h5,
+details > summary > h6{display:inline;margin:0;font-weight:600}
+details > summary > h2{font-size:16px;color:#111827}
+details > summary > h3{font-size:14px;color:#374151}
+details > summary > h4{font-size:13px;color:#374151}
+details > summary > h5{font-size:12px;color:#4b5563}
+details > summary > h6{font-size:11px;color:#6b7280;text-transform:uppercase;
+                       letter-spacing:.05em}
+.section-body{padding:6px 10px 6px 24px}
+
+/* Top-level App card */
+.app{background:#fff;border:1px solid #e5e7eb;border-radius:8px;
+     margin-bottom:14px;overflow:hidden}
+.app > summary{padding:12px 16px;background:#f9fafb;font-weight:600;
+               display:flex;align-items:center;gap:10px}
+.app-body{padding:14px 16px}
+
+.status{font-size:11px;padding:2px 8px;border-radius:10px;text-transform:uppercase;
+        letter-spacing:.04em}
+.status.approved{background:#dcfce7;color:#166534}
+.status.revoked,.status.expired{background:#fee2e2;color:#991b1b}
+.status.other{background:#e5e7eb;color:#374151}
+
+/* Hierarchy hints: colored left bars on the section bodies of each nesting level */
+.product > .section-body{border-left:3px solid #6366f1;padding-left:14px}
+.proxy > .section-body{border-left:3px solid #10b981;padding-left:14px}
+.subcard{background:#fafafa}
+
+table.kv{border-collapse:collapse;width:100%;margin-top:6px;font-size:13px}
+table.kv th{text-align:left;font-weight:600;padding:5px 10px 5px 0;
+            color:#374151;vertical-align:top;white-space:nowrap;width:170px}
+table.kv td{padding:5px 0;vertical-align:top;word-break:break-word}
+table.flows{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px}
+table.flows th,table.flows td{padding:6px 8px;border-bottom:1px solid #f1f5f9;
+                               text-align:left;vertical-align:top}
+table.flows th{background:#f9fafb;font-weight:600;font-size:12px}
+code{background:#f3f4f6;border-radius:3px;padding:1px 5px;font-size:12px;
+     font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;word-break:break-word}
+.pill{display:inline-block;background:#eef2ff;color:#3730a3;
+      font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;
+      padding:2px 7px;border-radius:10px;margin:1px 2px}
+.muted{color:#9ca3af;font-style:italic;font-size:12px}
+.error{color:#991b1b;background:#fef2f2;border:1px solid #fecaca;
+       border-radius:4px;padding:8px 10px;font-size:13px;margin:6px 0}
+.env-tag{display:inline-block;background:#fef3c7;color:#92400e;
+         font-size:11px;padding:2px 7px;border-radius:3px;margin-right:6px;
+         font-weight:600}
+.toc{background:#fff;border:1px solid #e5e7eb;border-radius:8px;
+     padding:14px 18px;margin-bottom:18px;font-size:13px}
+.toc a{color:#4f46e5;text-decoration:none;margin-right:14px;
+       display:inline-block;margin-bottom:4px}
+.toc a:hover{text-decoration:underline}
+.console-link{margin:6px 0 10px}
+.console-link a,.console-inline{color:#1a73e8;text-decoration:none;font-size:12px}
+.console-link a:hover,.console-inline:hover{text-decoration:underline}
+.console-inline{margin-left:8px;font-weight:normal}
+
+/* HTTP method badges */
+.method{display:inline-block;font-size:10px;font-weight:700;padding:2px 7px;
+        border-radius:4px;letter-spacing:.03em;
+        font-family:ui-monospace,Menlo,Consolas,monospace;
+        background:#e5e7eb;color:#374151}
+.m-get{background:#dbeafe;color:#1d4ed8}
+.m-post{background:#dcfce7;color:#15803d}
+.m-put{background:#fef3c7;color:#b45309}
+.m-patch{background:#ccfbf1;color:#0f766e}
+.m-delete{background:#fee2e2;color:#b91c1c}
+.m-head,.m-options{background:#ede9fe;color:#6d28d9}
+.m-any{background:#e5e7eb;color:#4b5563}
+.tbl-caption{font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase;
+             letter-spacing:.05em;margin:10px 0 2px}
+
+/* Clickable policy pills (open the policy-XML modal) */
+.pill.clickable{cursor:pointer;border:1px solid #c7d2fe}
+.pill.clickable:hover{background:#e0e7ff}
+
+/* Shared flow sections */
+.sharedflow > summary{background:#fdf4ff}
+
+/* Text-search highlights */
+mark.hl{background:#fde047;padding:0;border-radius:2px;scroll-margin:90px}
+mark.hl.active{background:#f97316;color:#fff}
+details{scroll-margin-top:70px}
+details.flash > summary{animation:flashbg 1.6s}
+@keyframes flashbg{0%{background:#fef08a}100%{background:transparent}}
+
+/* Best-match API results panel */
+#api-results{background:#fff;border:1px solid #e5e7eb;border-radius:8px;
+             padding:12px 16px;margin-bottom:14px;font-size:13px}
+.api-res-head{font-weight:600;margin-bottom:6px}
+.score{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;
+       font-weight:700}
+
+/* Policy XML modal */
+#policy-modal{position:fixed;inset:0;z-index:100;display:flex;
+              align-items:center;justify-content:center}
+#policy-modal[hidden]{display:none}
+.pm-backdrop{position:absolute;inset:0;background:rgba(15,23,42,.45)}
+.pm-box{position:relative;background:#fff;border-radius:10px;
+        max-width:min(900px,92vw);max-height:84vh;min-width:min(520px,90vw);
+        display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+.pm-head{display:flex;align-items:center;gap:8px;padding:12px 16px;
+         border-bottom:1px solid #e5e7eb;font-weight:600}
+.pm-close{margin-left:auto;border:none;background:transparent;font-size:16px;
+          cursor:pointer;color:#6b7280}
+.pm-close:hover{color:#111827}
+#pm-xml{margin:0;padding:14px 16px;overflow:auto;font-size:12px;line-height:1.45;
+        font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+        background:#0f172a;color:#e2e8f0;border-radius:0 0 10px 10px;
+        white-space:pre}
+"""
+
+TOOLBAR_HTML = """
+<script>
+function _setAllDetails(open){
+  document.querySelectorAll('details').forEach(function(d){ d.open = open; });
+}
+</script>
+<div class="controls" id="toolbar">
+  <button onclick="_setAllDetails(true)">Expand all</button>
+  <button onclick="_setAllDetails(false)">Collapse all</button>
+  <span class="sep"></span>
+  <input id="search-input" type="search"
+         placeholder="Search text — or paste a full API URL/path for best match"
+         title="Enter runs the text search; if the input looks like a URL/path it runs the best-match API search instead. Ctrl+Enter forces API match.">
+  <button onclick="doTextSearch()" title="Highlight every occurrence in the report">Find text</button>
+  <button onclick="doApiMatch()" title="Rank endpoints by longest matching path prefix">Best-match API</button>
+  <button onclick="clearSearch()">Clear</button>
+  <button id="hl-prev" onclick="hlNav(-1)" hidden>&#9664; Prev</button>
+  <button id="hl-next" onclick="hlNav(1)" hidden>Next &#9654;</button>
+  <span id="search-status" class="muted"></span>
+</div>
+<div id="api-results" hidden></div>
+"""
+
+MODAL_HTML = """
+<div id="policy-modal" hidden>
+  <div class="pm-backdrop" onclick="pmClose()"></div>
+  <div class="pm-box">
+    <div class="pm-head">
+      <code id="pm-title"></code>
+      <span id="pm-type" class="muted"></span>
+      <button class="pm-close" onclick="pmClose()" title="Close (Esc)">&#10005;</button>
+    </div>
+    <pre id="pm-xml"></pre>
+  </div>
+</div>
+"""
+
+APP_JS = r"""
+<script>
+var POLICY_DATA = {};
+var API_INDEX = [];
+(function(){
+  var pd = document.getElementById('policy-data');
+  var ai = document.getElementById('api-index');
+  try { POLICY_DATA = JSON.parse(pd ? pd.textContent : '{}') || {}; } catch(e) {}
+  try { API_INDEX = JSON.parse(ai ? ai.textContent : '[]') || []; } catch(e) {}
+})();
+
+/* ---------- policy XML modal ---------- */
+document.addEventListener('click', function(ev){
+  var el = ev.target && ev.target.closest ? ev.target.closest('.pill.clickable') : null;
+  if(!el) return;
+  var rec = POLICY_DATA[el.getAttribute('data-pkey')];
+  if(!rec) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  document.getElementById('pm-title').textContent = rec.name;
+  document.getElementById('pm-type').textContent = rec.type ? '(' + rec.type + ')' : '';
+  document.getElementById('pm-xml').textContent = rec.xml || '(policy content not captured)';
+  document.getElementById('policy-modal').hidden = false;
+});
+function pmClose(){ document.getElementById('policy-modal').hidden = true; }
+document.addEventListener('keydown', function(e){
+  if(e.key === 'Escape') pmClose();
+});
+
+/* ---------- fast text search (replaces laggy Ctrl+F) ---------- */
+var _marks = [], _hlPos = -1, HL_CAP = 500;
+
+function clearSearch(){
+  var panel = document.getElementById('api-results');
+  panel.hidden = true; panel.innerHTML = '';
+  document.getElementById('search-status').textContent = '';
+  document.getElementById('hl-prev').hidden = true;
+  document.getElementById('hl-next').hidden = true;
+  var marks = Array.prototype.slice.call(document.querySelectorAll('mark.hl'));
+  for(var i = 0; i < marks.length; i++){
+    var m = marks[i], p = m.parentNode;
+    p.replaceChild(document.createTextNode(m.textContent), m);
+    p.normalize();
+  }
+  _marks = []; _hlPos = -1;
+}
+
+function doTextSearch(){
+  var q = document.getElementById('search-input').value.trim();
+  clearSearch();
+  if(!q) return;
+  var ql = q.toLowerCase();
+  var tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+  var hits = [], n;
+  while((n = tw.nextNode())){
+    var pe = n.parentElement;
+    if(!pe) continue;
+    var tag = pe.tagName;
+    if(tag === 'SCRIPT' || tag === 'STYLE' || tag === 'MARK') continue;
+    if(pe.closest('#toolbar, #api-results, #policy-modal')) continue;
+    if(n.nodeValue.toLowerCase().indexOf(ql) !== -1) hits.push(n);
+  }
+  var made = 0;
+  for(var i = 0; i < hits.length && made < HL_CAP; i++){
+    made += markNode(hits[i], ql, HL_CAP - made);
+  }
+  _marks = Array.prototype.slice.call(document.querySelectorAll('mark.hl'));
+  var st = document.getElementById('search-status');
+  if(!_marks.length){ st.textContent = 'No matches.'; return; }
+  for(var j = 0; j < _marks.length; j++) openAncestors(_marks[j]);
+  document.getElementById('hl-prev').hidden = false;
+  document.getElementById('hl-next').hidden = false;
+  hlNav(1);
+}
+
+function markNode(node, ql, budget){
+  var text = node.nodeValue, lower = text.toLowerCase();
+  var idx = lower.indexOf(ql);
+  if(idx === -1 || budget <= 0) return 0;
+  var frag = document.createDocumentFragment(), last = 0, count = 0;
+  while(idx !== -1 && count < budget){
+    if(idx > last) frag.appendChild(document.createTextNode(text.slice(last, idx)));
+    var mk = document.createElement('mark');
+    mk.className = 'hl';
+    mk.textContent = text.slice(idx, idx + ql.length);
+    frag.appendChild(mk);
+    count++;
+    last = idx + ql.length;
+    idx = lower.indexOf(ql, last);
+  }
+  if(last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+  node.parentNode.replaceChild(frag, node);
+  return count;
+}
+
+function openAncestors(el){
+  var d = el.parentElement;
+  while(d){
+    if(d.tagName === 'DETAILS' && !d.open) d.open = true;
+    d = d.parentElement;
+  }
+}
+
+function hlNav(dir){
+  if(!_marks.length) return;
+  if(_hlPos >= 0) _marks[_hlPos].classList.remove('active');
+  _hlPos = (_hlPos + dir + _marks.length) % _marks.length;
+  var m = _marks[_hlPos];
+  m.classList.add('active');
+  m.scrollIntoView({block: 'center'});
+  document.getElementById('search-status').textContent =
+    (_hlPos + 1) + ' / ' + _marks.length +
+    (_marks.length >= HL_CAP ? '+' : '') + ' matches';
+}
+
+/* ---------- best-match API path search ---------- */
+function normalizeApiInput(raw){
+  var q = (raw || '').trim();
+  q = q.replace(/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//, '');   // strip scheme
+  q = q.split('?')[0].split('#')[0];                      // strip query/fragment
+  var slash = q.indexOf('/');
+  if(slash > 0){
+    var head = q.slice(0, slash);                         // strip host part
+    if(head.indexOf('.') !== -1 || head.indexOf(':') !== -1) q = q.slice(slash);
+  } else if(slash === -1 && (q.indexOf('.') !== -1 || q.indexOf(':') !== -1)){
+    q = '/';                                              // host only, no path
+  }
+  if(q.charAt(0) !== '/') q = '/' + q;
+  return q;
+}
+function pathSegs(p){
+  return p.split('/').filter(function(s){ return s.length > 0; });
+}
+/* Segment-wise prefix match honoring Apigee MatchesPath wildcards:
+   '*' matches exactly one segment, '**' matches the rest.
+   Returns {m: matched query segments, full: pattern fully consumed,
+            longer: pattern has segments beyond the query}. */
+function matchScore(patSegs, qSegs){
+  var i = 0;
+  for(var pi = 0; pi < patSegs.length; pi++){
+    var p = patSegs[pi];
+    if(p === '**'){ return {m: qSegs.length, full: true, longer: false}; }
+    if(i >= qSegs.length){ return {m: i, full: false, longer: true}; }
+    if(p === '*' || p.toLowerCase() === qSegs[i].toLowerCase()){ i++; continue; }
+    return {m: i, full: false, longer: false};
+  }
+  return {m: i, full: true, longer: false};
+}
+function looksLikeApiPath(v){
+  if(/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(v)) return true;
+  return v.indexOf('/') !== -1 && pathSegs(normalizeApiInput(v)).length >= 2;
+}
+function doApiMatch(){
+  var raw = document.getElementById('search-input').value;
+  clearSearch();
+  var q = normalizeApiInput(raw);
+  var qSegs = pathSegs(q);
+  var panel = document.getElementById('api-results');
+  panel.hidden = false;
+  if(!qSegs.length){
+    panel.innerHTML = '<div class="muted">Paste an API URL or path, e.g. ' +
+      '<code>api.example.com/api/test/get/columns</code></div>';
+    return;
+  }
+  var seen = {}, results = [];
+  for(var i = 0; i < API_INDEX.length; i++){
+    var e = API_INDEX[i];
+    var eSegs = pathSegs(e.path);
+    var r = matchScore(eSegs, qSegs);
+    if(r.m <= 0) continue;
+    /* kind: 0 exact, 1 endpoint is a prefix of your URL,
+             2 endpoint extends your URL, 3 diverges after the match */
+    var kind = r.full
+      ? (r.m === qSegs.length ? 0 : 1)
+      : (r.longer ? 2 : 3);
+    var dk = [e.proxy, e.env, e.path, (e.verbs || []).join(','), e.flow].join('|');
+    if(seen[dk]) continue;
+    seen[dk] = 1;
+    results.push({e: e, m: r.m, kind: kind});
+  }
+  if(!results.length){
+    panel.innerHTML = '<div class="muted">No endpoint matched <code>' +
+      escHtml(q) + '</code></div>';
+    return;
+  }
+  results.sort(function(a, b){
+    if(b.m !== a.m) return b.m - a.m;
+    if(a.kind !== b.kind) return a.kind - b.kind;
+    return a.e.path.length - b.e.path.length;
+  });
+  var shown = results.slice(0, 30);
+  var kindLabel = ['exact match', 'prefix of your URL',
+                   'longer than your URL', 'diverges after match'];
+  var h = ['<div class="api-res-head">Best matches for <code>' + escHtml(q) +
+           '</code> <span class="muted">· ' + results.length +
+           ' candidate(s), showing top ' + shown.length + '</span></div>'];
+  h.push('<table class="flows"><tr><th>Match</th><th>Methods</th>' +
+         '<th>Endpoint path</th><th>Proxy</th><th>Env</th>' +
+         '<th>App / Product</th><th></th></tr>');
+  for(var k = 0; k < shown.length; k++){
+    var r2 = shown[k], e2 = r2.e;
+    var verbs = (e2.verbs && e2.verbs.length)
+      ? e2.verbs.map(function(v){
+          return '<span class="method m-' + v.toLowerCase() + '">' +
+                 escHtml(v) + '</span>';
+        }).join(' ')
+      : '<span class="method m-any">ANY</span>';
+    var where = e2.app
+      ? escHtml(e2.app) + (e2.product
+          ? ' <span class="muted">/</span> ' + escHtml(e2.product) : '')
+      : '<span class="muted">not associated with an app</span>';
+    var flow = (e2.flow && e2.flow !== '(base path)')
+      ? ' <span class="muted">· flow ' + escHtml(e2.flow) + '</span>' : '';
+    h.push('<tr>' +
+      '<td><span class="score">' + r2.m + '/' + qSegs.length + '</span> ' +
+      '<span class="muted">' + kindLabel[r2.kind] + '</span></td>' +
+      '<td>' + verbs + '</td>' +
+      '<td><code>' + escHtml(e2.path) + '</code>' + flow + '</td>' +
+      '<td><code>' + escHtml(e2.proxy) + '</code></td>' +
+      '<td><span class="env-tag">' + escHtml(e2.env) + '</span></td>' +
+      '<td>' + where + '</td>' +
+      '<td><a href="#" onclick="return revealDep(\'' + e2.id + '\')">show &darr;</a></td>' +
+      '</tr>');
+  }
+  h.push('</table>');
+  panel.innerHTML = h.join('');
+}
+function escHtml(s){
+  var d = document.createElement('div');
+  d.textContent = s == null ? '' : String(s);
+  return d.innerHTML;
+}
+function revealDep(id){
+  var el = document.getElementById(id);
+  if(!el) return false;
+  openAncestors(el);
+  if(el.tagName === 'DETAILS') el.open = true;
+  el.scrollIntoView({block: 'start'});
+  el.classList.add('flash');
+  setTimeout(function(){ el.classList.remove('flash'); }, 1600);
+  return false;
+}
+
+document.getElementById('search-input').addEventListener('keydown', function(e){
+  if(e.key !== 'Enter') return;
+  e.preventDefault();
+  var v = this.value.trim();
+  if(!v) return;
+  if(e.ctrlKey || e.metaKey || e.shiftKey){ doApiMatch(); return; }
+  if(looksLikeApiPath(v)) doApiMatch(); else doTextSearch();
+});
+</script>
+"""
+
+
+def render_html(
+    org: str,
+    apps_data: list[dict[str, Any]],
+    cache_info: dict[str, Any] | None = None,
+    gcp_project: str = "",
+    orphan_proxies: list[dict[str, Any]] | None = None,
+) -> str:
+    orphan_proxies = orphan_proxies or []
+    ctx = RenderContext()
+    parts: list[str] = [
+        "<!doctype html><html><head><meta charset='utf-8'>",
+        f"<title>Apigee Inspection — {esc(org)}</title>",
+        f"<style>{CSS}</style></head><body>",
+        "<h1>Apigee Inspection Report</h1>",
+        (
+            f"<div class='meta'>Organization: <code>{esc(org)}</code> · "
+            f"Apps: {len(apps_data)} · "
+            f"Unassociated proxies: {len(orphan_proxies)} · "
+            f"Generated: {datetime.now(timezone.utc).isoformat(timespec='seconds')}"
+            + (
+                f" · Cache: {cache_info['hits']} hit(s), {cache_info['misses']} miss(es)"
+                if cache_info else ""
+            )
+            + "</div>"
+        ),
+        TOOLBAR_HTML,
+    ]
+
+    # Table of contents
+    parts.append("<div class='toc'><strong>Apps:</strong><br>")
+    for a in apps_data:
+        anchor = esc(a.get("appId") or a.get("name") or "")
+        parts.append(f"<a href='#app-{anchor}'>{esc(a.get('name'))}</a>")
+    if orphan_proxies:
+        parts.append(
+            f"<br><a href='#orphan-proxies'><strong>Proxies not associated "
+            f"with any app ({len(orphan_proxies)})</strong></a>"
+        )
+    parts.append("</div>")
+
+    for app in apps_data:
+        anchor = esc(app.get("appId") or app.get("name") or "")
+        status = (app.get("status") or "").lower()
+        status_cls = status if status in ("approved", "revoked", "expired") else "other"
+
+        # App body — every section inside is a closed <details>.
+        body_parts: list[str] = []
+
+        body_parts.append("<table class='kv'>")
+        body_parts.append(f"<tr><th>App ID</th><td><code>{esc(app.get('appId'))}</code></td></tr>")
+        if app.get("developerEmail") or app.get("developerId"):
+            body_parts.append(
+                f"<tr><th>Developer</th><td>{esc(app.get('developerEmail') or app.get('developerId'))}</td></tr>"
+            )
+        if app.get("createdAt"):
+            body_parts.append(f"<tr><th>Created</th><td>{esc(app['createdAt'])}</td></tr>")
+        if app.get("lastModifiedAt"):
+            body_parts.append(f"<tr><th>Last modified</th><td>{esc(app['lastModifiedAt'])}</td></tr>")
+        # GCP Console deep link to the app, when we know the project.
+        app_console = gcp_app_url(gcp_project, app.get("appId") or "")
+        if app_console:
+            body_parts.append(
+                f"<tr><th>GCP Console</th>"
+                f"<td><a href='{esc(app_console)}' target='_blank' rel='noopener'>"
+                f"Open this app in Cloud Console ↗</a></td></tr>"
+            )
+        body_parts.append("</table>")
+
+        if app.get("error"):
+            body_parts.append(f"<div class='error'>Inspection error: {esc(app['error'])}</div>")
+
+        # Credentials — show consumer keys (client IDs) and their status.
+        # NOTE: consumer SECRETS are deliberately not included in the rendered
+        # HTML, since the report is generally a sharable artifact.
+        credentials = app.get("credentials") or []
+        if credentials:
+            cred_rows = ["<table class='flows'>"
+                         "<tr><th>Client ID (consumer key)</th><th>Status</th>"
+                         "<th>Scopes</th><th>Products</th></tr>"]
+            for c in credentials:
+                status = (c.get("status") or "").lower()
+                status_cls = status if status in ("approved", "revoked", "expired") else "other"
+                scopes_text = ", ".join(c.get("scopes") or [])
+                scopes_cell = esc(scopes_text) if scopes_text else '<span class="muted">—</span>'
+                cred_rows.append(
+                    f"<tr>"
+                    f"<td><code>{esc(c.get('consumer_key') or '—')}</code></td>"
+                    f"<td><span class='status {status_cls}'>{esc(c.get('status') or 'n/a')}</span></td>"
+                    f"<td>{scopes_cell}</td>"
+                    f"<td>{esc(c.get('product_count'))}</td>"
+                    f"</tr>"
+                )
+            cred_rows.append("</table>")
+            cred_body = "".join(cred_rows)
+        else:
+            cred_body = "<div class='muted'>No credentials on this app.</div>"
+        body_parts.append(section(
+            3, f"Client IDs / Credentials ({len(credentials)})", cred_body
+        ))
+
+        # Custom attributes — collapsed.
+        if app.get("attributes"):
+            attr_rows = ["<table class='kv'>"]
+            for attr in app["attributes"]:
+                attr_rows.append(
+                    f"<tr><th>{esc(attr.get('name'))}</th>"
+                    f"<td>{esc(attr.get('value'))}</td></tr>"
+                )
+            attr_rows.append("</table>")
+            attr_body = "".join(attr_rows)
+        else:
+            attr_body = "<div class='muted'>No custom attributes.</div>"
+        body_parts.append(section(
+            3, f"Custom Attributes ({len(app.get('attributes') or [])})", attr_body
+        ))
+
+        # API products — collapsed, each product also collapsed.
+        products = app.get("products") or []
+        prod_blocks: list[str] = []
+        if not products:
+            prod_blocks.append("<div class='muted'>No API products associated.</div>")
+        for prod in products:
+            prod_inner: list[str] = []
+            prod_inner.append("<table class='kv'>")
+            prod_inner.append(
+                f"<tr><th>Credential status</th><td>{esc(prod.get('credential_status') or '—')}</td></tr>"
+            )
+            if prod.get("environments"):
+                envs = " ".join(f"<span class='env-tag'>{esc(e)}</span>" for e in prod["environments"])
+                prod_inner.append(f"<tr><th>Product environments</th><td>{envs}</td></tr>")
+            if prod.get("approvalType"):
+                prod_inner.append(f"<tr><th>Approval type</th><td>{esc(prod['approvalType'])}</td></tr>")
+            if prod.get("scopes"):
+                prod_inner.append(f"<tr><th>Scopes</th><td>{esc(', '.join(prod['scopes']))}</td></tr>")
+            prod_inner.append("</table>")
+
+            if prod.get("error"):
+                prod_inner.append(
+                    f"<div class='error'>Could not load product: {esc(prod['error'])}</div>"
+                )
+
+            proxy_list = prod.get("proxies") or []
+            if not proxy_list:
+                prod_inner.append("<div class='muted'>No API proxies on this product.</div>")
+            for proxy_block in proxy_list:
+                prod_inner.append(render_proxy_block(
+                    proxy_block, ctx, gcp_project,
+                    app_name=app.get("name") or "",
+                    product_name=prod["name"],
+                ))
+
+            prod_title = esc(prod["name"])
+            if prod.get("displayName"):
+                prod_title += f" <span class='muted'>— {esc(prod['displayName'])}</span>"
+            prod_blocks.append(section(
+                4,
+                f"Product: {prod_title}",
+                "".join(prod_inner),
+                css_class="product",
+            ))
+        body_parts.append(section(
+            3, f"API Products ({len(products)})", "".join(prod_blocks)
+        ))
+
+        # Final wrap: the app itself is the only "always-rendered" header.
+        parts.append(
+            f"<details class='app' id='app-{anchor}'>"
+            f"<summary><h2>{esc(app.get('name') or '(unnamed)')} "
+            f"<span class='status {status_cls}'>{esc(app.get('status') or 'n/a')}</span>"
+            f"</h2></summary><div class='app-body'>"
+            + "".join(body_parts)
+            + "</div></details>"
+        )
+
+    # Proxies that exist in the org but are not reachable through any app.
+    if orphan_proxies:
+        orphan_body: list[str] = [
+            "<div class='muted' style='margin-bottom:8px'>API proxies present "
+            "in the organization but not reachable through any developer app / "
+            "API product association. They may still be deployed and serving "
+            "traffic.</div>"
+        ]
+        for pb in orphan_proxies:
+            orphan_body.append(render_proxy_block(pb, ctx, gcp_project))
+        parts.append(
+            "<details class='app' id='orphan-proxies'>"
+            f"<summary><h2>Proxies not associated with any app "
+            f"<span class='status other'>{len(orphan_proxies)}</span></h2>"
+            "</summary><div class='app-body'>"
+            + "".join(orphan_body)
+            + "</div></details>"
+        )
+
+    # Data islands + modal + behavior. POLICY/API data must precede APP_JS.
+    parts.append(_json_script(ctx.policy_registry, "policy-data"))
+    parts.append(_json_script(ctx.api_index, "api-index"))
+    parts.append(MODAL_HTML)
+    parts.append(APP_JS)
+    parts.append("</body></html>")
+    return "\n".join(parts)
+
+
+# ============================================================================
+# Orchestration
+# ============================================================================
+
+MAX_SHAREDFLOW_DEPTH = 5
+
+
+def resolve_shared_flows(
+    client: ApigeeClient,
+    policies: list[dict[str, Any]],
+    env: str,
+    _chain: tuple[str, ...] = (),
+) -> dict[str, dict[str, Any]]:
+    """For every FlowCallout policy in `policies`, fetch the shared flow
+    deployed in `env` and parse its bundle. Recurses into shared flows that
+    call other shared flows; cycle-safe and depth-capped."""
+    out: dict[str, dict[str, Any]] = {}
+    for pol in policies or []:
+        sf_name = pol.get("sharedflow")
+        if not sf_name or sf_name in out:
+            continue
+        if sf_name in _chain:
+            out[sf_name] = {"error": "cycle detected (already in call chain)"}
+            continue
+        if len(_chain) >= MAX_SHAREDFLOW_DEPTH:
+            out[sf_name] = {
+                "error": f"max shared-flow nesting depth {MAX_SHAREDFLOW_DEPTH} reached"
+            }
+            continue
+        try:
+            deployments = client.get_sharedflow_deployments(sf_name)
+        except Exception as e:
+            out[sf_name] = {"error": str(e)}
+            continue
+        rev = None
+        for d in deployments:
+            if d.get("environment") == env:
+                rev = str(d.get("revision", "")) or None
+                break
+        if not rev:
+            out[sf_name] = {"error": f"not deployed in environment '{env}'"}
+            continue
+        bundle = client.get_sharedflow_bundle(sf_name, rev)
+        nested: dict[str, dict[str, Any]] = {}
+        if not bundle.get("error"):
+            nested = resolve_shared_flows(
+                client, bundle.get("policies") or [], env, _chain + (sf_name,)
+            )
+        out[sf_name] = {"revision": rev, "bundle": bundle, "nested": nested}
+    return out
+
+
+def build_proxy_block(client: ApigeeClient, proxy_name: str) -> dict[str, Any]:
+    """Deployments → bundles → resolved target servers → shared flows for one
+    proxy. Shared by the per-app walk and the unassociated-proxy walk."""
+    try:
+        deployments = client.get_proxy_deployments(proxy_name)
+    except Exception as e:
+        return {"proxy": proxy_name, "deployments": [], "error": str(e)}
+
+    dep_blocks: list[dict[str, Any]] = []
+    for d in deployments:
+        env = d.get("environment", "")
+        rev = str(d.get("revision", ""))
+        if rev:
+            bundle = client.get_bundle(proxy_name, rev)
+        else:
+            bundle = {
+                "error": "no revision number",
+                "proxy_endpoints": [],
+                "target_endpoints": [],
+                "policies": [],
+            }
+
+        # Resolve target-server names → full URLs in this deployment's env.
+        # Same revision can be deployed to multiple envs with different
+        # target-server configs, so this lookup is env-scoped, not bundle-scoped.
+        resolved: dict[str, list[dict[str, Any]]] = {}
+        for te in bundle.get("target_endpoints", []) or []:
+            te_name = te.get("name", "")
+            lb_path = te.get("load_balancer_path") or ""
+            server_blocks: list[dict[str, Any]] = []
+            for srv_name in te.get("load_balancer_servers", []) or []:
+                ts = client.get_target_server(env, srv_name)
+                if "error" in ts:
+                    server_blocks.append({"name": srv_name, "error": ts["error"]})
+                    continue
+                server_blocks.append({
+                    "name": srv_name,
+                    "host": ts.get("host"),
+                    "port": ts.get("port"),
+                    "protocol": ts.get("protocol"),
+                    "enabled": ts.get("isEnabled", True),
+                    "ssl_enabled": bool((ts.get("sSLInfo") or {}).get("enabled")),
+                    "url": target_server_to_url(ts, lb_path),
+                })
+            if server_blocks:
+                resolved[te_name] = server_blocks
+
+        # Follow FlowCallout policies into their shared flows (recursively).
+        try:
+            shared_flows = resolve_shared_flows(
+                client, bundle.get("policies") or [], env
+            )
+        except Exception as e:
+            shared_flows = {}
+            print(
+                f"    ! shared-flow resolution failed for {proxy_name}/{env}: {e}",
+                file=sys.stderr,
+            )
+
+        dep_blocks.append({
+            "environment": env,
+            "revision": rev,
+            "bundle": bundle,
+            "resolved_targets": resolved,
+            "shared_flows": shared_flows,
+        })
+    return {"proxy": proxy_name, "deployments": dep_blocks}
+
+
+def collect_app_data(client: ApigeeClient, app: dict[str, Any]) -> dict[str, Any]:
+    """Gather products → proxies → deployments → bundles for a single app."""
+    # Credentials — surface the consumer keys (client IDs). The consumer SECRET
+    # is intentionally NOT stored on the report data: it would end up in the
+    # rendered HTML, which is generally a sharable artifact.
+    credentials_out: list[dict[str, Any]] = []
+    for cred in app.get("credentials") or []:
+        credentials_out.append({
+            "consumer_key": cred.get("consumerKey", ""),
+            "status": cred.get("status", "") or "",
+            "issued_at": cred.get("issuedAt"),
+            "expires_at": cred.get("expiresAt"),
+            "scopes": [s for s in (cred.get("scopes") or []) if s],
+            "product_count": len(cred.get("apiProducts") or []),
+        })
+
+    # Unique API products referenced by any credential, keeping the best status
+    products_seen: dict[str, str] = {}
+    for cred in app.get("credentials") or []:
+        cred_status = cred.get("status", "") or ""
+        for ap in cred.get("apiProducts") or []:
+            name = ap.get("apiproduct") or ap.get("name")
+            if not name:
+                continue
+            ap_status = ap.get("status") or cred_status
+            if products_seen.get(name) != "approved":
+                products_seen[name] = ap_status
+
+    products_out: list[dict[str, Any]] = []
+    for prod_name, cred_status in sorted(products_seen.items()):
+        block: dict[str, Any] = {
+            "name": prod_name,
+            "credential_status": cred_status,
+        }
+        try:
+            prod = client.get_api_product(prod_name)
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else "?"
+            block["error"] = f"HTTP {status}"
+            products_out.append(block)
+            continue
+        except Exception as e:
+            block["error"] = str(e)
+            products_out.append(block)
+            continue
+
+        block["displayName"] = prod.get("displayName")
+        block["environments"] = prod.get("environments") or []
+        block["approvalType"] = prod.get("approvalType")
+        block["scopes"] = [s for s in (prod.get("scopes") or []) if s]
+
+        # Proxies live either in `proxies` or under `operationGroup.operationConfigs[].apiSource`
+        proxies = list(prod.get("proxies") or [])
+        og = prod.get("operationGroup") or {}
+        for op in og.get("operationConfigs") or []:
+            api = op.get("apiSource")
+            if api and api not in proxies:
+                proxies.append(api)
+
+        block["proxies"] = [
+            build_proxy_block(client, proxy_name) for proxy_name in proxies
+        ]
+        products_out.append(block)
+
+    return {
+        "name": app.get("name"),
+        "appId": app.get("appId"),
+        "status": app.get("status"),
+        "developerId": app.get("developerId"),
+        "developerEmail": app.get("developerEmail"),
+        "createdAt": app.get("createdAt"),
+        "lastModifiedAt": app.get("lastModifiedAt"),
+        "attributes": app.get("attributes") or [],
+        "credentials": credentials_out,
+        "products": products_out,
+    }
+
+
+def _resolve(cli_value: str | None, env_var: str, config_value: str, placeholder_prefix: str = "<") -> str:
+    """Precedence: CLI arg > env var > CONFIG constant. Reject placeholders."""
+    val = cli_value or os.environ.get(env_var) or config_value
+    if not val or val.startswith(placeholder_prefix):
+        return ""
+    return val
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--org", help="Override APIGEE_ORG / CONFIG.")
+    parser.add_argument("--token", help="Override APIGEE_TOKEN / CONFIG.")
+    parser.add_argument("--output", "-o", default=None,
+                        help="HTML report output path. Default: <org>-<YYYY-MM-DD>.html")
+    parser.add_argument("--cache", default=None,
+                        help=f"Bundle cache file (default: {CACHE_PATH}).")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Do not read or write the bundle cache for this run.")
+    parser.add_argument("--max-apps", type=int, default=None,
+                        help="Limit number of apps inspected (for debugging).")
+    parser.add_argument("--no-proxy", action="store_true",
+                        help="Disable the NTLM forward proxy even if USE_PROXY=True.")
+    parser.add_argument("--gcp-project", default=None,
+                        help="GCP project hosting the Apigee org. Used for Cloud "
+                             "Console deep links. Defaults to GCP_PROJECT / APIGEE_ORG.")
+    args = parser.parse_args()
+
+    org = _resolve(args.org, "APIGEE_ORG", APIGEE_ORG)
+    token = _resolve(args.token, "APIGEE_TOKEN", APIGEE_TOKEN)
+    if not org:
+        print("ERROR: APIGEE_ORG is not set (edit CONFIG, set env var, or pass --org).", file=sys.stderr)
+        return 2
+    if not token:
+        print("ERROR: APIGEE_TOKEN is not set (edit CONFIG, set env var, or pass --token).", file=sys.stderr)
+        return 2
+
+    use_proxy = USE_PROXY and not args.no_proxy
+    if use_proxy:
+        print(f"[*] Routing via NTLMv2 proxy {PROXY_URL} "
+              f"as {PROXY_DOMAIN + chr(92) if PROXY_DOMAIN else ''}{PROXY_USERNAME}",
+              file=sys.stderr)
+
+    try:
+        session = build_session(
+            token=token,
+            use_proxy=use_proxy,
+            proxy_url=PROXY_URL,
+            proxy_username=PROXY_USERNAME,
+            proxy_password=PROXY_PASSWORD,
+            proxy_domain=PROXY_DOMAIN,
+            proxy_workstation=PROXY_WORKSTATION,
+            tls_verify=TLS_VERIFY,
+        )
+    except (ImportError, ValueError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    # Output filename: <org>-<YYYY-MM-DD>.html unless overridden.
+    if args.output:
+        output_path = args.output
+    else:
+        # Sanitize the org name in case it contains chars that aren't filename-safe.
+        safe_org = "".join(c if c.isalnum() or c in "._-" else "_" for c in org)
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        output_path = f"{safe_org}-{date_str}.html"
+
+    # Persistent bundle cache.
+    cache_path = "" if args.no_cache else (args.cache or CACHE_PATH)
+    cache = BundleCache(cache_path) if cache_path else None
+    if cache and cache.previous_written_at:
+        print(
+            f"[*] Loaded bundle cache from {cache.path} "
+            f"(last written {cache.previous_written_at}, "
+            f"{len(cache.bundles)} entries).",
+            file=sys.stderr,
+        )
+    elif cache:
+        print(f"[*] No prior cache at {cache.path}; starting fresh.", file=sys.stderr)
+
+    client = ApigeeClient(org, session, cache=cache)
+
+    print(f"[*] Listing apps in org '{org}'…", file=sys.stderr)
+    apps = client.list_apps()
+    if args.max_apps:
+        apps = apps[: args.max_apps]
+    print(f"[*] Found {len(apps)} app(s).", file=sys.stderr)
+
+    collected: list[dict[str, Any]] = []
+    for i, app in enumerate(apps, 1):
+        name = app.get("name", "(unnamed)")
+        print(f"[{i}/{len(apps)}] {name}", file=sys.stderr)
+        try:
+            collected.append(collect_app_data(client, app))
+        except Exception as e:
+            print(f"    ! failed: {e}", file=sys.stderr)
+            collected.append({
+                "name": name,
+                "appId": app.get("appId"),
+                "status": app.get("status"),
+                "attributes": app.get("attributes") or [],
+                "products": [],
+                "error": str(e),
+            })
+
+    # Proxies not reachable through any app: everything the org knows about
+    # minus everything we already rendered under an app → product.
+    seen_proxies: set[str] = set()
+    for a in collected:
+        for prod in a.get("products") or []:
+            for pb in prod.get("proxies") or []:
+                if pb.get("proxy"):
+                    seen_proxies.add(pb["proxy"])
+
+    orphan_blocks: list[dict[str, Any]] = []
+    try:
+        all_proxies = client.list_proxies()
+    except Exception as e:
+        print(f"[!] Could not list org proxies: {e}", file=sys.stderr)
+        all_proxies = []
+    orphans = [p for p in all_proxies if p not in seen_proxies]
+    if orphans:
+        print(
+            f"[*] {len(orphans)} prox(ies) not associated with any app; inspecting…",
+            file=sys.stderr,
+        )
+    for i, pname in enumerate(orphans, 1):
+        print(f"    [{i}/{len(orphans)}] {pname}", file=sys.stderr)
+        try:
+            orphan_blocks.append(build_proxy_block(client, pname))
+        except Exception as e:
+            print(f"    ! failed: {e}", file=sys.stderr)
+            orphan_blocks.append(
+                {"proxy": pname, "deployments": [], "error": str(e)}
+            )
+
+    cache_info = (
+        {"hits": cache.hits, "misses": cache.misses} if cache else None
+    )
+    # GCP project for Cloud Console deep links: CLI > env > CONFIG > APIGEE_ORG.
+    gcp_project = (
+        args.gcp_project
+        or os.environ.get("GCP_PROJECT")
+        or (GCP_PROJECT if not GCP_PROJECT.startswith("<") else "")
+        or org
+    )
+    html_out = render_html(
+        org, collected,
+        cache_info=cache_info,
+        gcp_project=gcp_project,
+        orphan_proxies=orphan_blocks,
+    )
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html_out)
+    print(f"[*] Wrote {output_path} ({len(html_out):,} bytes).", file=sys.stderr)
+
+    if cache:
+        cache.save()
+        total = cache.hits + cache.misses
+        skip_pct = (100.0 * cache.hits / total) if total else 0.0
+        print(
+            f"[*] Cache: {cache.hits} hit(s), {cache.misses} miss(es) "
+            f"({skip_pct:.0f}% downloads avoided) → {cache.path}",
+            file=sys.stderr,
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
