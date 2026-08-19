@@ -37,17 +37,22 @@ The HTML report is built to stay fast on huge orgs:
     hydrated into the DOM only when opened, searched, or deep-linked, so the
     initial DOM stays small regardless of org size. Policy XML is stored
     once per unique policy (content-hash dedup).
-  - Use the toolbar search, NOT the browser's Ctrl+F: Ctrl+F only sees
-    already-rendered sections, while the toolbar search string-scans the
-    unrendered templates too, hydrates only the sections with hits, and
-    highlights with prev/next navigation.
+  - The browser's native Ctrl+F is untouched, but note it only sees
+    sections that are currently rendered. The toolbar's "Find text" search
+    covers the whole report: it string-scans the unrendered templates too,
+    hydrates only the sections with hits, and highlights with prev/next
+    navigation.
 
-The HTML report includes:
+The HTML report includes three search modes in the toolbar:
+  - "Find text": full-report text search (see above).
+  - "Find proxy": substring match over proxy NAMES only — type part of a
+    proxy name and get the matching proxies (envs, app usage) with a jump
+    link to each one's details section.
   - "Best-match API" search: paste a full URL such as
     api.example.com/api/test/get/columns and endpoints are ranked by how
     many leading path segments they match (MatchesPath wildcards * and **
     are honored).
-  - Click any policy pill to view that policy's XML in a modal.
+Plus: click any policy pill to view that policy's XML in a modal.
 
 Configuration (edit the CONFIG block below) or override via CLI / env vars.
 
@@ -960,6 +965,7 @@ class RenderContext:
         self.policy_registry: dict[str, dict[str, str]] = {}
         self._policy_by_hash: dict[str, str] = {}
         self.api_index: list[dict[str, Any]] = []
+        self.proxy_index: list[dict[str, Any]] = []  # for the Find-proxy search
         self.proxy_anchor: dict[str, str] = {}   # proxy name → details element id
         self.current_lz = ""                     # lazy block id while rendering it
         self.eager = False                       # --eager: no lazy templates
@@ -1467,6 +1473,12 @@ def render_proxy_details(
     px_id = f"px-{len(ctx.proxy_anchor) + 1}"
     lz_id = ctx.new_lazy_id()
     ctx.proxy_anchor[proxy_name] = px_id
+    ctx.proxy_index.append({
+        "name": proxy_name,
+        "id": px_id,
+        "envs": [d.get("environment") or "" for d in deps],
+        "apps": len(used_by),
+    })
 
     app_label = used_by[0][0] if used_by else ""
     if len(used_by) > 1:
@@ -1680,6 +1692,9 @@ code{background:#f3f4f6;border-radius:3px;padding:1px 5px;font-size:12px;
 /* Text-search highlights */
 mark.hl{background:#fde047;padding:0;border-radius:2px;scroll-margin:90px}
 mark.hl.active{background:#f97316;color:#fff}
+/* Matched fragment inside a proxy name (Find-proxy results); separate class
+   so it never interacts with the text-search mark machinery. */
+.nm{background:#fde047;border-radius:2px;padding:0 1px}
 details{scroll-margin-top:70px}
 details.flash > summary{animation:flashbg 1.6s}
 @keyframes flashbg{0%{background:#fef08a}100%{background:transparent}}
@@ -1728,9 +1743,10 @@ function _setAllDetails(open){
   <button onclick="_setAllDetails(false)">Collapse all</button>
   <span class="sep"></span>
   <input id="search-input" type="search"
-         placeholder="Search text — or paste a full API URL/path for best match"
-         title="Enter runs the text search; if the input looks like a URL/path it runs the best-match API search instead. Ctrl+Enter forces API match.">
+         placeholder="Search text, part of a proxy name, or a full API URL/path"
+         title="Enter runs the text search; if the input looks like a URL/path it runs the best-match API search instead. Ctrl+Enter forces API match. Use the Find proxy button to match proxy names.">
   <button onclick="doTextSearch()" title="Highlight every occurrence in the report">Find text</button>
+  <button onclick="doProxySearch()" title="List proxies whose NAME contains the input">Find proxy</button>
   <button onclick="doApiMatch()" title="Rank endpoints by longest matching path prefix">Best-match API</button>
   <button onclick="clearSearch()">Clear</button>
   <button id="hl-prev" onclick="hlNav(-1)" hidden>&#9664; Prev</button>
@@ -1801,11 +1817,14 @@ APP_JS = r"""
 <script>
 var POLICY_DATA = {};
 var API_INDEX = [];
+var PROXY_INDEX = [];
 (function(){
   var pd = document.getElementById('policy-data');
   var ai = document.getElementById('api-index');
+  var pi = document.getElementById('proxy-index');
   try { POLICY_DATA = JSON.parse(pd ? pd.textContent : '{}') || {}; } catch(e) {}
   try { API_INDEX = JSON.parse(ai ? ai.textContent : '[]') || []; } catch(e) {}
+  try { PROXY_INDEX = JSON.parse(pi ? pi.textContent : '[]') || []; } catch(e) {}
 })();
 
 /* ---------- lazy hydration ----------
@@ -1992,6 +2011,67 @@ function hlNav(dir){
     (_marks.length >= HL_CAP ? '+' : '') + ' matches' + _hlSuffix;
 }
 
+/* ---------- proxy-name search ----------
+   Substring match over PROXY NAMES only (not page text, not endpoint paths).
+   Ranked: exact name, then earliest match position, then alphabetical. */
+function doProxySearch(){
+  var q = document.getElementById('search-input').value.trim().toLowerCase();
+  clearSearch();
+  var panel = document.getElementById('api-results');
+  panel.hidden = false;
+  if(!q){
+    panel.innerHTML = '<div class="muted">Type part of a proxy name, then ' +
+      'press Find proxy.</div>';
+    return;
+  }
+  var results = [];
+  for(var i = 0; i < PROXY_INDEX.length; i++){
+    var e = PROXY_INDEX[i];
+    var pos = e.name.toLowerCase().indexOf(q);
+    if(pos === -1) continue;
+    results.push({e: e, pos: pos, exact: e.name.toLowerCase() === q});
+  }
+  if(!results.length){
+    panel.innerHTML = '<div class="muted">No proxy name contains <code>' +
+      escHtml(q) + '</code> (' + PROXY_INDEX.length + ' proxies in the org).</div>';
+    return;
+  }
+  results.sort(function(a, b){
+    if(a.exact !== b.exact) return a.exact ? -1 : 1;
+    if(a.pos !== b.pos) return a.pos - b.pos;
+    return a.e.name < b.e.name ? -1 : 1;
+  });
+  var shown = results.slice(0, 50);
+  var h = ['<div class="api-res-head">Proxies matching <code>' + escHtml(q) +
+           '</code> <span class="muted">· ' + results.length + ' of ' +
+           PROXY_INDEX.length + ' prox(ies)' +
+           (results.length > shown.length ? ', showing first ' + shown.length : '') +
+           '</span></div>'];
+  h.push('<table class="flows"><tr><th>Proxy</th><th>Environments</th>' +
+         '<th>Used by</th><th></th></tr>');
+  for(var k = 0; k < shown.length; k++){
+    var r = shown[k], e2 = r.e, nm = e2.name;
+    var nameHtml = '<code>' + escHtml(nm.slice(0, r.pos)) +
+      '<span class="nm">' + escHtml(nm.slice(r.pos, r.pos + q.length)) + '</span>' +
+      escHtml(nm.slice(r.pos + q.length)) + '</code>';
+    var envs = (e2.envs && e2.envs.length)
+      ? e2.envs.map(function(v){
+          return '<span class="env-tag">' + escHtml(v) + '</span>';
+        }).join(' ')
+      : '<span class="muted">not deployed</span>';
+    var apps = e2.apps > 0
+      ? e2.apps + ' app link(s)'
+      : '<span class="muted">not associated with an app</span>';
+    h.push('<tr><td>' + nameHtml + '</td>' +
+      '<td>' + envs + '</td>' +
+      '<td>' + apps + '</td>' +
+      '<td><a href="#" onclick="return revealProxy(\'' + e2.id + '\')">show &darr;</a></td>' +
+      '</tr>');
+  }
+  h.push('</table>');
+  panel.innerHTML = h.join('');
+}
+
 /* ---------- best-match API path search ---------- */
 function normalizeApiInput(raw){
   var q = (raw || '').trim();
@@ -2130,18 +2210,9 @@ document.getElementById('search-input').addEventListener('keydown', function(e){
   if(e.ctrlKey || e.metaKey || e.shiftKey){ doApiMatch(); return; }
   if(looksLikeApiPath(v)) doApiMatch(); else doTextSearch();
 });
-
-/* Redirect Ctrl+F / Cmd+F into the report's own search. The native find
-   only sees already-rendered sections (and used to freeze on huge reports);
-   the toolbar search covers unrendered content too. */
-document.addEventListener('keydown', function(e){
-  if((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')){
-    e.preventDefault();
-    var inp = document.getElementById('search-input');
-    inp.focus();
-    inp.select();
-  }
-});
+/* The browser's native Ctrl+F is deliberately left untouched. Note that it
+   only sees sections that are currently rendered; "Find text" covers the
+   whole report, including sections that were never opened. */
 </script>
 """
 
@@ -2389,6 +2460,7 @@ def render_html(
     # disappears when the interactive layer really initialized.
     parts.append(_json_script(ctx.policy_registry, "policy-data"))
     parts.append(_json_script(ctx.api_index, "api-index"))
+    parts.append(_json_script(ctx.proxy_index, "proxy-index"))
     parts.append(MODAL_HTML)
     parts.append(APP_JS)
     parts.append(BOOT_CHECK_JS)
