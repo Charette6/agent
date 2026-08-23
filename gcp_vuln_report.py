@@ -254,16 +254,26 @@ def issue_fix_state(pi: dict, vuln: dict):
     fixed = pi.get("fixedVersion") or {}
     kind = (fixed.get("kind") or "").upper()
     name = fixed.get("fullName") or fixed.get("name") or ""
+
+    # Explicit "no known fix" sentinel beats everything else.
     if kind == "MAXIMUM":
         return False, "", "fixedVersion.kind=MAXIMUM"
-    if "fixAvailable" in pi:
-        return bool(pi["fixAvailable"]), (name if pi["fixAvailable"] else ""), \
-            "packageIssue.fixAvailable"
-    if kind == "NORMAL" or (name and kind not in ("MINIMUM", "VERSION_KIND_UNSPECIFIED")):
-        return True, name, "fixedVersion"
-    if "fixAvailable" in vuln:
-        return bool(vuln["fixAvailable"]), name, "vulnerability.fixAvailable"
-    return False, "", "no fix information"
+
+    # proto3 JSON omits default values, so `fixAvailable: false` is NOT serialised -
+    # the key is simply absent. Absent therefore means false, not "unknown", and
+    # testing `"fixAvailable" in pi` only ever detects the true case.
+    explicit = pi.get("fixAvailable")
+    if explicit is True:
+        return True, name, "packageIssue.fixAvailable=true"
+    if kind == "NORMAL" and name:
+        return True, name, "fixedVersion=" + name
+    if explicit is False:
+        return False, "", "packageIssue.fixAvailable=false"
+
+    # No per-package evidence of a fix. Deliberately NOT falling back to
+    # vulnerability.fixAvailable: that flag is an OR across every package in the
+    # occurrence, so a single fixable sibling would mark this package fixable too.
+    return False, "", "no per-package fix evidence"
 
 
 def norm_sev(value) -> str:
@@ -702,6 +712,17 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
                        if meta.get("prefer_tag") else " (most recently uploaded digest)"))
     else:
         versions = "every digest in the repository"
+    basis_counts = {}
+    for img in images:
+        for v in img["vulns"]:
+            k = (v["fix_available"], v.get("fix_basis", "?"))
+            basis_counts[k] = basis_counts.get(k, 0) + 1
+    basis_rows = "".join(
+        '<tr><td>%s</td><td><code>%s</code></td><td class="num">%d</td></tr>'
+        % ("fix available" if k[0] else "<b>no fix</b>", e(k[1]), n)
+        for k, n in sorted(basis_counts.items(), key=lambda kv: -kv[1])
+    ) or '<tr><td colspan="3">no findings</td></tr>'
+
     head_cells = "".join(f'<th class="num">{s.title()}</th>' for s in SEVERITIES)
     total_cells = "".join(f'<th class="num">{totals.get(s, 0)}</th>' for s in SEVERITIES)
 
@@ -745,6 +766,13 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
 
 <h2 style="font-size:17px;margin:22px 0 10px">Per-image detail</h2>
 {''.join(blocks)}
+
+<div class="card"><b style="font-size:13px">Classification basis</b>
+<div class="tags" style="margin:4px 0 8px">Which API field decided each finding's fix
+state. <code>no per-package fix evidence</code> means the package carried neither
+<code>fixAvailable</code> nor a concrete <code>fixedVersion</code>.</div>
+<table><tr><th>Fix state</th><th>Deciding field</th><th class="num">Findings</th></tr>
+{basis_rows}</table></div>
 
 <footer>Source: GCP Artifact Analysis (Container Analysis API) occurrences of kind
 VULNERABILITY. A finding counts as <b>unfixable</b> when no affected package has a
@@ -926,6 +954,19 @@ def main(argv=None) -> int:
 
     unfix = sum(1 for i in images for v in i["vulns"] if not v["fix_available"])
     errs = sum(1 for i in images if i.get("error"))
+    basis = {}
+    for i in images:
+        for v in i["vulns"]:
+            key = ("fixable   " if v["fix_available"] else "unfixable ") + v.get("fix_basis", "?")
+            basis[key] = basis.get(key, 0) + 1
+    if basis and not args.quiet:
+        print("", file=sys.stderr)
+        print("Classification basis (why each finding landed where it did):",
+              file=sys.stderr)
+        for key in sorted(basis, key=lambda k: -basis[k]):
+            print(f"  {basis[key]:6d}  {key}", file=sys.stderr)
+        print(file=sys.stderr)
+
     stale = [i for i in images if (i.get("scan") or {}).get("stale")]
     print(f"Report written to {os.path.abspath(args.output)} "
           f"({len(images)} images, {unfix} unfixable findings"
