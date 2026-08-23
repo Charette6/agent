@@ -325,6 +325,89 @@ def parse_occurrence(occ: dict) -> list:
     return rows
 
 
+def parse_ts(value: str):
+    """RFC3339 -> aware datetime, or None. Tolerates 'Z' and long fractions."""
+    if not value:
+        return None
+    v = value.strip().replace("Z", "+00:00")
+    if "." in v:  # fromisoformat pre-3.11 only accepts 3 or 6 fractional digits
+        head, _, tail = v.partition(".")
+        digits = "".join(c for c in tail if c.isdigit())[:6]
+        offset = tail[len(digits):] if len(tail) > len(digits) else ""
+        if not offset.startswith(("+", "-")):
+            offset = "+00:00"
+        v = f"{head}.{digits.ljust(6, '0')}{offset}"
+    try:
+        return _dt.datetime.fromisoformat(v)
+    except ValueError:
+        return None
+
+
+def age_days(value: str):
+    ts = parse_ts(value)
+    if ts is None:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=_dt.timezone.utc)
+    return (_dt.datetime.now(_dt.timezone.utc) - ts).days
+
+
+def fetch_discovery_for_image(scan_project: str, image_uri: str, token: str,
+                              stale_days: int = 30) -> dict:
+    """Scan freshness for one image, from its DISCOVERY occurrence.
+
+    This is what the console's "stale" indicator reflects. Artifact Analysis only
+    keeps re-evaluating an image against new CVE data while continuous analysis is
+    ACTIVE; once it goes INACTIVE the VULNERABILITY occurrences stop being updated
+    and freeze at the last scan. Findings read back after that point are a snapshot,
+    not the current state of the world.
+    """
+    resource_url = image_uri if image_uri.startswith("https://") else "https://" + image_uri
+    flt = 'kind="DISCOVERY" AND resourceUrl="' + resource_url + '"'
+    url = f"{CA_HOST}/projects/{scan_project}/occurrences"
+    best = None
+    for occ in paged(url, token, {"filter": flt}, "occurrences", page_size=100):
+        if best is None or (occ.get("updateTime") or "") > (best.get("updateTime") or ""):
+            best = occ
+    if best is None:
+        return {"found": False, "status": "", "continuous_analysis": "",
+                "last_scan_time": "", "occurrence_update": "", "stale": None,
+                "scan_age_days": None, "note": "no DISCOVERY occurrence for this digest"}
+
+    d = best.get("discovery") or {}
+    last_scan = d.get("lastScanTime") or best.get("updateTime") or ""
+    continuous = (d.get("continuousAnalysis") or "").upper()
+    age = age_days(last_scan)
+    stale = (continuous == "INACTIVE") or (age is not None and age > stale_days)
+    err = (d.get("analysisStatusError") or {}).get("message", "")
+    return {
+        "found": True,
+        "status": (d.get("analysisStatus") or "").upper(),
+        "continuous_analysis": continuous,
+        "last_scan_time": last_scan,
+        "occurrence_update": best.get("updateTime", ""),
+        "scan_age_days": age,
+        "stale": bool(stale),
+        "note": err,
+    }
+
+
+def fetch_note_for_occurrence(occurrence_name: str, token: str) -> dict:
+    """The VULNERABILITY note behind an occurrence.
+
+    The occurrence is a per-image snapshot written at scan time; the note is
+    Google's current record for the CVE. When an image is stale these two drift
+    apart, and note.vulnerability.details[] is the authority on whether a fixed
+    package actually exists for a given CPE.
+    """
+    if not occurrence_name:
+        return {}
+    try:
+        return http_get_json(f"{CA_HOST}/{occurrence_name}/notes", token)
+    except ApiError as exc:
+        return {"error": str(exc).splitlines()[0]}
+
+
 def fetch_vulns_for_image(scan_project: str, image_uri: str, token: str,
                           raw_sink: list = None) -> list:
     """All VULNERABILITY occurrences attached to one image digest."""
@@ -354,7 +437,7 @@ def fetch_vulns_for_image(scan_project: str, image_uri: str, token: str,
 
 
 def collect(images: list, scan_project: str, token: str, workers: int, quiet: bool,
-            raw_sink: list = None) -> list:
+            raw_sink: list = None, scan_status: bool = True, stale_days: int = 30) -> list:
     results = []
     total = len(images)
     done = 0
@@ -363,9 +446,16 @@ def collect(images: list, scan_project: str, token: str, workers: int, quiet: bo
         rec = dict(img)
         try:
             rec["vulns"] = fetch_vulns_for_image(scan_project, img["uri"], token, raw_sink)
+            rec["scan"] = (fetch_discovery_for_image(scan_project, img["uri"], token, stale_days)
+                           if scan_status else {})
+            # when the findings themselves were last touched
+            rec["findings_updated"] = max((v.get("update_time") or "" for v in rec["vulns"]),
+                                          default="")
             rec["error"] = None
         except ApiError as exc:
             rec["vulns"] = []
+            rec["scan"] = {}
+            rec["findings_updated"] = ""
             rec["error"] = str(exc).splitlines()[0]
         return rec
 
@@ -374,9 +464,14 @@ def collect(images: list, scan_project: str, token: str, workers: int, quiet: bo
             done += 1
             if not quiet:
                 unfix = sum(1 for v in rec["vulns"] if not v["fix_available"])
+                scan = rec.get("scan") or {}
+                mark = ""
+                if scan.get("stale"):
+                    mark = (f"  STALE (last scan {scan.get('last_scan_time', '')[:10]}, "
+                            f"continuous analysis {scan.get('continuous_analysis') or 'unknown'})")
                 flag = ("  ERROR: " + rec["error"]) if rec["error"] else ""
                 print(f"[{done}/{total}] {rec['uri'][:90]}  "
-                      f"vulns={len(rec['vulns'])} unfixable={unfix}{flag}", file=sys.stderr)
+                      f"vulns={len(rec['vulns'])} unfixable={unfix}{mark}{flag}", file=sys.stderr)
             results.append(rec)
     results.sort(key=lambda r: (r["name"], r["uri"]))
     return results
@@ -431,6 +526,8 @@ label.chk{font-size:13px;color:var(--muted);cursor:pointer;user-select:none}
 .clean{color:#2b7a3f;font-weight:600}
 .warn{color:#8a5a00}
 .advisory{border-left:4px solid #b8860b;font-size:13px;color:#4a4a4a}
+.stalebox{border-left:4px solid #8b1a1a;font-size:13px;color:#4a4a4a}
+.stale{background:#8b1a1a}.fresh{background:#2b7a3f}.unknownscan{background:#6b7280}
 .hidden{display:none}
 a{color:#2159a5}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
@@ -493,13 +590,36 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
         uploaded = (f'<div class="tags">uploaded {e(img["upload_time"][:19].replace("T", " "))}'
                     f' UTC</div>') if img.get("upload_time") else ""
 
+        scan = img.get("scan") or {}
+        bits = []
+        if img.get("error"):
+            bits.append(f'<div class="err">{e(img["error"])}</div>')
+        if scan.get("stale"):
+            age = scan.get("scan_age_days")
+            bits.append('<span class="pill stale">STALE</span>')
+            bits.append('<div class="tags">last scan %s%s<br>continuous analysis: %s</div>'
+                        % (e((scan.get("last_scan_time") or "?")[:10]),
+                           f" ({age}d ago)" if age is not None else "",
+                           e(scan.get("continuous_analysis") or "unknown")))
+        elif scan.get("found"):
+            bits.append('<span class="pill fresh">CURRENT</span>')
+            bits.append('<div class="tags">last scan %s</div>'
+                        % e((scan.get("last_scan_time") or "?")[:10]))
+        elif scan and not scan.get("found"):
+            bits.append('<span class="pill unknownscan">NO SCAN</span>')
+            bits.append(f'<div class="tags">{e(scan.get("note", ""))}</div>')
+        if img.get("findings_updated"):
+            bits.append('<div class="tags">findings updated %s</div>'
+                        % e(img["findings_updated"][:10]))
+        scan_cell = "".join(bits)
+
         rows.append(
             f'<tr class="imgrow" data-count="{len(vulns)}" data-search="{hay}">'
             f'<td><code>{e(img["name"])}</code><div class="tags">{tags}</div></td>'
             f'<td class="uri">{uri_cell}{uploaded}</td>'
             + "".join(f'<td class="num">{pill(s, counts.get(s, 0))}</td>' for s in SEVERITIES)
             + f'<td class="num"><b>{len(vulns)}</b></td>'
-            + f'<td class="err">{e(img.get("error") or "")}</td></tr>'
+            + f'<td>{scan_cell}</td></tr>'
         )
 
         if vulns:
@@ -545,8 +665,21 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
             f'<div class="tags uri">{uri_cell}{uploaded}</div>{body}</details>'
         )
 
+    stale_imgs = [i for i in images if (i.get("scan") or {}).get("stale")]
     mismatch = sum(1 for i in images for v in i["vulns"] if v.get("cpe_mismatch"))
     advisory = ""
+    if stale_imgs:
+        advisory += (
+            '<div class="card stalebox"><b>%d of %d image(s) have stale scan results.</b> '
+            'Artifact Analysis stops re-evaluating an image against new CVE data once '
+            'continuous analysis goes INACTIVE (typically ~30 days after the last push), '
+            'so their findings below are frozen at the last scan date shown and may not '
+            'reflect fixes published since. Re-push the image to restart analysis.<div '
+            'class="tags" style="margin-top:6px">%s</div></div>'
+            % (len(stale_imgs), len(images),
+               "<br>".join(html.escape(i["name"]) + " - last scan " +
+                           html.escape((i["scan"].get("last_scan_time") or "?")[:10])
+                           for i in stale_imgs[:12])))
     if mismatch and not include_fixable:
         advisory = (
             '<div class="card advisory"><b>%d finding(s)</b> were classified as fixable '
@@ -604,7 +737,7 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
   </div>
   <table>
     <tr><th>Image</th><th>GCP image URL</th>{head_cells}
-      <th class="num">Total</th><th>Notes</th></tr>
+      <th class="num">Total</th><th>Scan status</th></tr>
     {''.join(rows)}
     <tr><th>All images</th><th></th>{total_cells}<th class="num">{grand}</th><th></th></tr>
   </table>
@@ -666,6 +799,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Print the untouched occurrence JSON for this CVE (repeat the run with "
                         "--image to narrow it down) so it can be compared against the console")
     p.add_argument("--raw-out", help="Dump every raw occurrence exactly as the API returned it")
+    p.add_argument("--no-scan-status", action="store_true",
+                   help="Skip the DISCOVERY lookup that reports scan freshness")
+    p.add_argument("--stale-days", type=int, default=30,
+                   help="Flag an image as stale when its last scan is older than this")
+    p.add_argument("--fail-on-stale", action="store_true",
+                   help="Exit non-zero if any reported image has stale scan results")
     p.add_argument("--from-json", help="Render from a previous --json-out dump (no API calls)")
     p.add_argument("--workers", type=int, default=8, help="Parallel image queries")
     p.add_argument("-q", "--quiet", action="store_true", help="Suppress progress output")
@@ -722,7 +861,8 @@ def main(argv=None) -> int:
             print(f"{len(images)} image digest(s) to query.", file=sys.stderr)
 
         raw_sink = [] if (args.explain or args.raw_out) else None
-        images = collect(images, scan_project, token, args.workers, args.quiet, raw_sink)
+        images = collect(images, scan_project, token, args.workers, args.quiet,
+                         raw_sink, not args.no_scan_status, args.stale_days)
 
         if raw_sink is not None:
             if args.raw_out:
@@ -743,7 +883,21 @@ def main(argv=None) -> int:
                             print(f'    -> package={row["package"]!r} '
                                   f'fix_available={row["fix_available"]} '
                                   f'basis={row["fix_basis"]} '
-                                  f'cpe_mismatch={row["cpe_mismatch"]}')
+                                  f'cpe_mismatch={row["cpe_mismatch"]} '
+                                  f'occurrence_updated={row["update_time"]}')
+
+                    note = fetch_note_for_occurrence(hit["occurrence"].get("name", ""), token)
+                    details = ((note.get("vulnerability") or {}).get("details") or [])
+                    pkgs = {r["package"] for r in parse_occurrence(hit["occurrence"])}
+                    print(f'    note updated: {note.get("updateTime", "?")}  '
+                          f'({len(details)} detail entries)')
+                    for d in details:
+                        if d.get("affectedPackage") in pkgs:
+                            fv = d.get("fixedVersion") or {}
+                            print(f'      note says: package={d.get("affectedPackage")!r} '
+                                  f'cpe={d.get("affectedCpeUri")} '
+                                  f'fixedVersion={fv.get("fullName") or fv.get("kind")} '
+                                  f'obsolete={d.get("isObsolete", False)}')
                 print()
         meta = {
             "project": args.project or "(explicit URIs)",
@@ -751,6 +905,7 @@ def main(argv=None) -> int:
             "repository": args.repository or "(explicit URIs)",
             "scan_project": scan_project,
             "latest_only": latest_only,
+            "stale_days": args.stale_days,
             "prefer_tag": args.prefer_tag,
             "generated_at": _dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
         }
@@ -771,9 +926,22 @@ def main(argv=None) -> int:
 
     unfix = sum(1 for i in images for v in i["vulns"] if not v["fix_available"])
     errs = sum(1 for i in images if i.get("error"))
+    stale = [i for i in images if (i.get("scan") or {}).get("stale")]
     print(f"Report written to {os.path.abspath(args.output)} "
           f"({len(images)} images, {unfix} unfixable findings"
           + (f", {errs} image(s) failed" if errs else "") + ")", file=sys.stderr)
+    if stale:
+        print(f"WARNING: {len(stale)} of {len(images)} image(s) have STALE scan results - "
+              "their findings are frozen at the last scan and may not reflect fixes "
+              "published since. Re-push to restart continuous analysis.", file=sys.stderr)
+        for i in stale[:10]:
+            sc = i["scan"]
+            print(f"  {i['name']}  last scan {(sc.get('last_scan_time') or '?')[:10]} "
+                  f"({sc.get('scan_age_days')}d ago), "
+                  f"continuous analysis {sc.get('continuous_analysis') or 'unknown'}",
+                  file=sys.stderr)
+        if args.fail_on_stale:
+            return 3
     return 0
 
 
