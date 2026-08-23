@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""
+gcp_vuln_report.py
+
+Download container vulnerability findings for a GCP Artifact Registry (or GCR)
+repository using the Artifact Registry + Artifact Analysis (Container Analysis)
+REST APIs, and render a self-contained HTML report listing the UNFIXABLE
+vulnerabilities of each image, grouped by severity (CRITICAL/HIGH/MEDIUM/LOW).
+
+Authentication is a plain OAuth2 access token (Bearer), supplied by the caller:
+    --token <token> | --token-file <path> | env GCP_ACCESS_TOKEN | --use-gcloud
+
+Required IAM (on the project holding the registry / the occurrences):
+    roles/artifactregistry.reader
+    roles/containeranalysis.occurrences.viewer   (or roles/containeranalysis.viewer)
+
+Stdlib only - no pip installs needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as futures
+import datetime as _dt
+import html
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+AR_HOST = "https://artifactregistry.googleapis.com/v1"
+CA_HOST = "https://containeranalysis.googleapis.com/v1"
+
+SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "MINIMAL"]
+SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
+UNKNOWN_SEV = "UNSPECIFIED"
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+class ApiError(RuntimeError):
+    pass
+
+
+def http_get_json(url: str, token: str, timeout: int = 60, retries: int = 4) -> dict:
+    """GET a JSON document with a Bearer token, retrying transient failures."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/json",
+            "User-Agent": "gcp-vuln-report/1.0",
+        },
+        method="GET",
+    )
+    delay = 1.5
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")[:600]
+            if exc.code in (401, 403):
+                raise ApiError(
+                    f"HTTP {exc.code} for {url}\n{body}\n"
+                    "-> token is missing/expired or the caller lacks IAM permission."
+                ) from exc
+            if exc.code in (429, 500, 502, 503, 504) and attempt < retries:
+                last_err = ApiError(f"HTTP {exc.code}: {body}")
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise ApiError(f"HTTP {exc.code} for {url}\n{body}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < retries:
+                last_err = ApiError(str(exc))
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise ApiError(f"Network error for {url}: {exc}") from exc
+    raise last_err or ApiError("unreachable")
+
+
+def paged(url_base: str, token: str, params: dict, item_key: str, page_size: int = 1000):
+    """Yield every item across all pages of a Google API list endpoint."""
+    page_token = None
+    while True:
+        q = dict(params)
+        q["pageSize"] = page_size
+        if page_token:
+            q["pageToken"] = page_token
+        url = url_base + "?" + urllib.parse.urlencode(q)
+        data = http_get_json(url, token)
+        for item in data.get(item_key, []) or []:
+            yield item
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            return
+
+
+# --------------------------------------------------------------------------- #
+# Token
+# --------------------------------------------------------------------------- #
+def resolve_token(args) -> str:
+    if args.token:
+        return args.token.strip()
+    if args.token_file:
+        with open(args.token_file, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    env = os.environ.get("GCP_ACCESS_TOKEN") or os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN")
+    if env:
+        return env.strip()
+    if args.use_gcloud:
+        try:
+            out = subprocess.run(
+                ["gcloud", "auth", "print-access-token"],
+                capture_output=True, text=True, check=True, shell=(os.name == "nt"),
+            )
+            return out.stdout.strip()
+        except Exception as exc:  # noqa: BLE001
+            raise SystemExit(f"could not obtain a token from gcloud: {exc}")
+    raise SystemExit(
+        "No access token. Use --token / --token-file, set GCP_ACCESS_TOKEN, "
+        "or pass --use-gcloud."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Image URIs and Cloud Console links
+# --------------------------------------------------------------------------- #
+# gcr.io hosts are backed by Artifact Registry; map them to their AR coordinates.
+GCR_HOSTS = {
+    "gcr.io": ("us", "gcr.io"),
+    "us.gcr.io": ("us", "us.gcr.io"),
+    "eu.gcr.io": ("europe", "eu.gcr.io"),
+    "asia.gcr.io": ("asia", "asia.gcr.io"),
+}
+
+
+def parse_image_uri(uri: str) -> dict:
+    """Split HOST/PROJECT/REPO/IMAGE/PATH@sha256:... into its parts.
+
+    `image` keeps any nested path (e.g. "team/api"), which is what both the
+    display name and the Cloud Console link need.
+    """
+    clean = uri[len("https://"):] if uri.startswith("https://") else uri
+    path, _, digest = clean.partition("@")
+    parts = [p for p in path.split("/") if p]
+    host = parts[0] if parts else ""
+    if host in GCR_HOSTS:
+        location, repository = GCR_HOSTS[host]
+        project = parts[1] if len(parts) > 1 else ""
+        image = "/".join(parts[2:])
+    elif host.endswith("-docker.pkg.dev"):
+        location = host[: -len("-docker.pkg.dev")]
+        project = parts[1] if len(parts) > 1 else ""
+        repository = parts[2] if len(parts) > 2 else ""
+        image = "/".join(parts[3:])
+    else:  # unknown host - degrade gracefully rather than crash
+        location = repository = project = ""
+        image = "/".join(parts[1:]) or path
+    return {
+        "host": host, "project": project, "location": location,
+        "repository": repository, "image": image, "digest": digest,
+    }
+
+
+def console_url(uri: str) -> str:
+    """Cloud Console deep link to this exact image digest (empty if unknown)."""
+    p = parse_image_uri(uri)
+    if not (p["project"] and p["location"] and p["repository"] and p["image"]):
+        return ""
+    image = urllib.parse.quote(p["image"], safe="")
+    base = (f"https://console.cloud.google.com/artifacts/docker/"
+            f"{p['project']}/{p['location']}/{p['repository']}/{image}")
+    if p["digest"]:
+        base += "/" + urllib.parse.quote(p["digest"], safe=":")
+    return base + "?project=" + urllib.parse.quote(p["project"], safe="")
+
+
+def image_record(uri: str, tags=None, upload_time: str = "", size_bytes: int = 0) -> dict:
+    p = parse_image_uri(uri)
+    return {
+        "uri": uri,
+        "name": p["image"] or uri,
+        "digest": p["digest"],
+        "tags": list(tags or []),
+        "upload_time": upload_time,
+        "size_bytes": size_bytes,
+        "console_url": console_url(uri),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Image discovery
+# --------------------------------------------------------------------------- #
+def list_images(project: str, location: str, repository: str, token: str) -> list:
+    """List every docker image (digest) in an Artifact Registry repository."""
+    url = (f"{AR_HOST}/projects/{project}/locations/{location}"
+           f"/repositories/{repository}/dockerImages")
+    images = []
+    for img in paged(url, token, {}, "dockerImages"):
+        images.append(image_record(
+            img.get("uri", ""),
+            tags=img.get("tags") or [],
+            upload_time=img.get("uploadTime") or img.get("buildTime") or "",
+            size_bytes=int(img.get("imageSizeBytes") or 0),
+        ))
+    return images
+
+
+def dedupe_latest(images: list, prefer_tag: str = "") -> list:
+    """Keep exactly one digest per image name: the current/latest version.
+
+    Selection order: a digest carrying --prefer-tag wins; otherwise the most
+    recent uploadTime; ties break on the digest string so runs are stable.
+    """
+    def rank(img):
+        return (1 if prefer_tag and prefer_tag in img["tags"] else 0,
+                img["upload_time"] or "",
+                img["digest"])
+
+    best = {}
+    for img in images:
+        cur = best.get(img["name"])
+        if cur is None or rank(img) > rank(cur):
+            best[img["name"]] = img
+    return sorted(best.values(), key=lambda i: i["name"])
+
+
+# --------------------------------------------------------------------------- #
+# Vulnerability retrieval
+# --------------------------------------------------------------------------- #
+def fix_available(vuln: dict) -> bool:
+    """True if a fix exists for this finding, False if it is unfixable."""
+    issues = vuln.get("packageIssue") or []
+    for pi in issues:
+        if "fixAvailable" in pi:
+            if pi["fixAvailable"]:
+                return True
+        else:
+            kind = (pi.get("fixedVersion") or {}).get("kind")
+            if kind and kind != "MAXIMUM":
+                return True
+    if issues:
+        return False
+    return bool(vuln.get("fixAvailable"))
+
+
+def norm_sev(value) -> str:
+    v = (value or "").upper()
+    return v if v in SEV_RANK else UNKNOWN_SEV
+
+
+def parse_occurrence(occ: dict) -> dict:
+    vuln = occ.get("vulnerability") or {}
+    issues = vuln.get("packageIssue") or []
+    first = issues[0] if issues else {}
+    note = occ.get("noteName", "")
+    cve = note.split("/")[-1] if note else (vuln.get("shortDescription") or "UNKNOWN")
+    affected = first.get("affectedVersion") or {}
+    fixed = first.get("fixedVersion") or {}
+    urls = [u.get("url") for u in (vuln.get("relatedUrls") or []) if u.get("url")]
+    return {
+        "cve": cve,
+        "severity": norm_sev(vuln.get("effectiveSeverity") or vuln.get("severity")),
+        "raw_severity": norm_sev(vuln.get("severity")),
+        "cvss": vuln.get("cvssScore"),
+        "package": first.get("affectedPackage", ""),
+        "package_type": first.get("packageType", ""),
+        "installed_version": affected.get("fullName") or affected.get("name", ""),
+        "fixed_version": "" if fixed.get("kind") == "MAXIMUM" else (
+            fixed.get("fullName") or fixed.get("name") or ""),
+        "fix_available": fix_available(vuln),
+        "description": (vuln.get("shortDescription") or "").strip(),
+        "urls": urls[:3],
+    }
+
+
+def fetch_vulns_for_image(scan_project: str, image_uri: str, token: str) -> list:
+    """All VULNERABILITY occurrences attached to one image digest."""
+    resource_url = image_uri if image_uri.startswith("https://") else "https://" + image_uri
+    flt = 'kind="VULNERABILITY" AND resourceUrl="' + resource_url + '"'
+    url = f"{CA_HOST}/projects/{scan_project}/occurrences"
+    seen = {}
+    for occ in paged(url, token, {"filter": flt}, "occurrences", page_size=1000):
+        rec = parse_occurrence(occ)
+        key = rec["cve"] + "|" + rec["package"] + "|" + rec["installed_version"]
+        if key not in seen:
+            seen[key] = rec
+    return sorted(
+        seen.values(),
+        key=lambda r: (SEV_RANK.get(r["severity"], 99), -(r["cvss"] or 0), r["cve"]),
+    )
+
+
+def collect(images: list, scan_project: str, token: str, workers: int, quiet: bool) -> list:
+    results = []
+    total = len(images)
+    done = 0
+
+    def work(img):
+        rec = dict(img)
+        try:
+            rec["vulns"] = fetch_vulns_for_image(scan_project, img["uri"], token)
+            rec["error"] = None
+        except ApiError as exc:
+            rec["vulns"] = []
+            rec["error"] = str(exc).splitlines()[0]
+        return rec
+
+    with futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for rec in pool.map(work, images):
+            done += 1
+            if not quiet:
+                unfix = sum(1 for v in rec["vulns"] if not v["fix_available"])
+                flag = ("  ERROR: " + rec["error"]) if rec["error"] else ""
+                print(f"[{done}/{total}] {rec['uri'][:90]}  "
+                      f"vulns={len(rec['vulns'])} unfixable={unfix}{flag}", file=sys.stderr)
+            results.append(rec)
+    results.sort(key=lambda r: (r["name"], r["uri"]))
+    return results
+
+
+# --------------------------------------------------------------------------- #
+# HTML report
+# --------------------------------------------------------------------------- #
+CSS = """
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1b1f24;--muted:#5c6672;--line:#e3e7ec;
+--crit:#8b1a1a;--high:#c1440e;--med:#b8860b;--low:#3b6ea5;--unk:#6b7280;}
+*{box-sizing:border-box}
+body{margin:0;padding:28px;background:var(--bg);color:var(--ink);
+font:14px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+h1{margin:0 0 4px;font-size:22px}
+.sub{color:var(--muted);margin-bottom:22px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;
+padding:16px 18px;margin-bottom:18px}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);
+vertical-align:top;font-size:13px}
+th{background:#f0f2f5;font-weight:600;white-space:nowrap}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.pill{display:inline-block;min-width:34px;text-align:center;padding:1px 8px;
+border-radius:10px;color:#fff;font-size:12px;font-weight:600}
+.CRITICAL{background:var(--crit)} .HIGH{background:var(--high)}
+.MEDIUM{background:var(--med)} .LOW{background:var(--low)}
+.MINIMAL{background:var(--unk)} .UNSPECIFIED{background:var(--unk)}
+.zero{background:#dfe3e8;color:#7b838d}
+.kpis{display:flex;gap:12px;flex-wrap:wrap;margin:6px 0 2px}
+.kpi{flex:1 1 130px;border:1px solid var(--line);border-radius:8px;padding:10px 14px;
+background:#fbfcfd}
+.kpi b{display:block;font-size:24px;line-height:1.2}
+.kpi span{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+details{margin-top:10px}
+summary{cursor:pointer;font-weight:600;padding:8px 0;outline:none}
+summary::marker{color:var(--muted)}
+code{background:#f1f3f6;padding:1px 5px;border-radius:4px;font-size:12px;
+font-family:ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+tr.imgrow td:first-child{min-width:170px}
+.tags{color:var(--muted);font-size:12px}
+td.uri{max-width:430px}
+.uri code{background:none;padding:0;font-size:11.5px;color:#2159a5;
+word-break:break-all}
+.uri a{text-decoration:none}
+.uri a:hover code{text-decoration:underline}
+.err{color:#8b1a1a;font-size:12.5px}
+.filterbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+input[type=search]{padding:7px 10px;border:1px solid var(--line);border-radius:6px;
+min-width:280px;font-size:13px}
+label.chk{font-size:13px;color:var(--muted);cursor:pointer;user-select:none}
+.clean{color:#2b7a3f;font-weight:600}
+.hidden{display:none}
+a{color:#2159a5}
+footer{color:var(--muted);font-size:12px;margin-top:24px}
+@media print{body{background:#fff;padding:0} details{page-break-inside:avoid}}
+"""
+
+JS = """
+function applyFilter(){
+  var q=(document.getElementById('q').value||'').toLowerCase();
+  var only=document.getElementById('onlyvuln').checked;
+  document.querySelectorAll('details.image').forEach(function(d){
+    var n=parseInt(d.dataset.count,10)||0;
+    var ok=(!q||d.dataset.search.indexOf(q)>=0)&&(!only||n>0);
+    d.classList.toggle('hidden',!ok);
+  });
+  document.querySelectorAll('tr.imgrow').forEach(function(tr){
+    var n=parseInt(tr.dataset.count,10)||0;
+    var ok=(!q||tr.dataset.search.indexOf(q)>=0)&&(!only||n>0);
+    tr.classList.toggle('hidden',!ok);
+  });
+}
+function toggleAll(open){
+  document.querySelectorAll('details.image').forEach(function(d){d.open=open;});
+}
+"""
+
+
+def sev_counts(vulns: list) -> dict:
+    counts = {s: 0 for s in SEVERITIES + [UNKNOWN_SEV]}
+    for v in vulns:
+        counts[v["severity"]] = counts.get(v["severity"], 0) + 1
+    return counts
+
+
+def pill(sev: str, n: int) -> str:
+    cls = sev if n else "zero"
+    return f'<span class="pill {cls}">{n}</span>'
+
+
+def render_html(meta: dict, images: list, include_fixable: bool) -> str:
+    e = html.escape
+    rows, blocks = [], []
+    totals = {s: 0 for s in SEVERITIES + [UNKNOWN_SEV]}
+    grand = 0
+
+    for img in images:
+        vulns = [v for v in img["vulns"] if include_fixable or not v["fix_available"]]
+        counts = sev_counts(vulns)
+        for s, n in counts.items():
+            totals[s] = totals.get(s, 0) + n
+        grand += len(vulns)
+        tags = e(", ".join(img["tags"])) or "&lt;untagged&gt;"
+        hay = e((img["uri"] + " " + " ".join(img["tags"]) + " " +
+                 " ".join(v["cve"] + " " + v["package"] for v in vulns)).lower())
+        img_link = img.get("console_url") or console_url(img["uri"])
+        uri_cell = f'<code>{e(img["uri"])}</code>'
+        if img_link:
+            uri_cell = (f'<a href="{e(img_link)}" target="_blank" rel="noopener" '
+                        f'title="Open in Google Cloud console">{uri_cell}</a>')
+        uploaded = (f'<div class="tags">uploaded {e(img["upload_time"][:19].replace("T", " "))}'
+                    f' UTC</div>') if img.get("upload_time") else ""
+
+        rows.append(
+            f'<tr class="imgrow" data-count="{len(vulns)}" data-search="{hay}">'
+            f'<td><code>{e(img["name"])}</code><div class="tags">{tags}</div></td>'
+            f'<td class="uri">{uri_cell}{uploaded}</td>'
+            + "".join(f'<td class="num">{pill(s, counts.get(s, 0))}</td>' for s in SEVERITIES)
+            + f'<td class="num"><b>{len(vulns)}</b></td>'
+            + f'<td class="err">{e(img.get("error") or "")}</td></tr>'
+        )
+
+        if vulns:
+            detail = ['<table><tr><th>Severity</th><th>CVE</th><th class="num">CVSS</th>'
+                      '<th>Package</th><th>Installed version</th><th>Type</th>'
+                      + ('<th>Fixed in</th>' if include_fixable else '')
+                      + '<th>Summary</th></tr>']
+            for v in vulns:
+                link = (f'<a href="{e(v["urls"][0])}" target="_blank" '
+                        f'rel="noopener">{e(v["cve"])}</a>') if v["urls"] else e(v["cve"])
+                fixcell = ""
+                if include_fixable:
+                    fixcell = (f'<td>{e(v["fixed_version"]) or "yes"}</td>'
+                               if v["fix_available"] else '<td>-</td>')
+                detail.append(
+                    f'<tr><td><span class="pill {v["severity"]}">{v["severity"]}</span></td>'
+                    f'<td>{link}</td>'
+                    f'<td class="num">{"" if v["cvss"] is None else v["cvss"]}</td>'
+                    f'<td><code>{e(v["package"])}</code></td>'
+                    f'<td><code>{e(v["installed_version"])}</code></td>'
+                    f'<td>{e(v["package_type"])}</td>{fixcell}'
+                    f'<td>{e(v["description"][:180])}</td></tr>'
+                )
+            detail.append("</table>")
+            body = "".join(detail)
+        elif img.get("error"):
+            body = f'<p class="err">{e(img["error"])}</p>'
+        else:
+            body = '<p class="clean">No unfixable vulnerabilities.</p>'
+
+        badge = " ".join(f'<span class="pill {s}">{s[0]}:{counts.get(s, 0)}</span>'
+                         for s in SEVERITIES if counts.get(s, 0))
+        blocks.append(
+            f'<details class="image card" data-count="{len(vulns)}" data-search="{hay}">'
+            f'<summary>{e(img["name"])} <span class="tags">({tags})</span> - '
+            f'{len(vulns)} finding(s) {badge}</summary>'
+            f'<div class="tags uri">{uri_cell}{uploaded}</div>{body}</details>'
+        )
+
+    kpis = "".join(
+        f'<div class="kpi"><span>{s}</span><b class="pill {s}" '
+        f'style="font-size:20px;padding:2px 12px">{totals.get(s, 0)}</b></div>'
+        for s in SEVERITIES
+    )
+    scope = "all vulnerabilities" if include_fixable else "unfixable vulnerabilities only"
+    repo_line = (f"{meta['location']}-docker.pkg.dev/{meta['project']}/{meta['repository']}"
+                 if meta.get("location") not in (None, "", "-") else meta.get("repository", ""))
+    if meta.get("latest_only", True):
+        versions = ("latest version of each image"
+                    + (f' (preferring the "{e(meta["prefer_tag"])}" tag)'
+                       if meta.get("prefer_tag") else " (most recently uploaded digest)"))
+    else:
+        versions = "every digest in the repository"
+    head_cells = "".join(f'<th class="num">{s.title()}</th>' for s in SEVERITIES)
+    total_cells = "".join(f'<th class="num">{totals.get(s, 0)}</th>' for s in SEVERITIES)
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Container vulnerability report - {e(meta.get('repository', ''))}</title>
+<style>{CSS}</style></head><body>
+<h1>Container vulnerability report</h1>
+<div class="sub">
+  Repository <code>{e(repo_line)}</code>
+  &nbsp;&middot;&nbsp; scope: <b>{scope}</b>
+  &nbsp;&middot;&nbsp; versions: <b>{versions}</b>
+  &nbsp;&middot;&nbsp; images: <b>{len(images)}</b>
+  &nbsp;&middot;&nbsp; findings: <b>{grand}</b>
+  &nbsp;&middot;&nbsp; generated {e(meta.get('generated_at', ''))}
+</div>
+
+<div class="card"><div class="kpis">{kpis}
+  <div class="kpi"><span>Total</span><b>{grand}</b></div>
+  <div class="kpi"><span>Images</span><b>{len(images)}</b></div>
+</div></div>
+
+<div class="card">
+  <div class="filterbar">
+    <input id="q" type="search" placeholder="Filter by image, tag, CVE or package..."
+           oninput="applyFilter()">
+    <label class="chk"><input id="onlyvuln" type="checkbox" onchange="applyFilter()">
+      only images with findings</label>
+    <label class="chk"><a href="#" onclick="toggleAll(true);return false">expand all</a> &middot;
+      <a href="#" onclick="toggleAll(false);return false">collapse all</a></label>
+  </div>
+  <table>
+    <tr><th>Image</th><th>GCP image URL</th>{head_cells}
+      <th class="num">Total</th><th>Notes</th></tr>
+    {''.join(rows)}
+    <tr><th>All images</th><th></th>{total_cells}<th class="num">{grand}</th><th></th></tr>
+  </table>
+</div>
+
+<h2 style="font-size:17px;margin:22px 0 10px">Per-image detail</h2>
+{''.join(blocks)}
+
+<footer>Source: GCP Artifact Analysis (Container Analysis API) occurrences of kind
+VULNERABILITY. A finding counts as <b>unfixable</b> when no affected package has a
+fixed version available (<code>fixAvailable=false</code> /
+<code>fixedVersion.kind=MAXIMUM</code>). Severity shown is the effective severity
+reported by GCP. Each image URL links to that exact digest in the Google Cloud
+console.</footer>
+<script>{JS}</script>
+</body></html>"""
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Download GCP Artifact Registry vulnerabilities and build an HTML report.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--project", help="GCP project that owns the repository")
+    p.add_argument("--location", help="Repository location, e.g. us-central1, europe, me-central2")
+    p.add_argument("--repository", help="Artifact Registry repository name")
+    p.add_argument("--scan-project", help="Project holding the scan occurrences "
+                                          "(defaults to --project)")
+
+    p.add_argument("--token", help="OAuth2 access token")
+    p.add_argument("--token-file", help="File containing the access token")
+    p.add_argument("--use-gcloud", action="store_true",
+                   help="Fall back to `gcloud auth print-access-token`")
+
+    p.add_argument("--image", action="append", default=[],
+                   help="Only these image names (repeatable). Default: the whole repo")
+    p.add_argument("--image-uri", action="append", default=[],
+                   help="Skip discovery and scan these exact digest URIs (repeatable)")
+    p.add_argument("--tagged-only", action="store_true", help="Skip untagged digests")
+    p.add_argument("--all-digests", action="store_true",
+                   help="Report every digest. Default: only the latest version of each image")
+    p.add_argument("--prefer-tag", default="",
+                   help="When picking the latest version, prefer the digest carrying this "
+                        "tag (e.g. latest, prod) over the most recently uploaded one")
+    p.add_argument("--latest-only", action="store_true",
+                   help=argparse.SUPPRESS)  # now the default; kept so old commands still run
+    p.add_argument("--max-images", type=int, default=0, help="Cap image count (0 = no cap)")
+
+    p.add_argument("--include-fixable", action="store_true",
+                   help="Report every vulnerability, not just the unfixable ones")
+    p.add_argument("--min-severity", choices=SEVERITIES, help="Drop findings below this severity")
+
+    p.add_argument("-o", "--output", default="vulnerability-report.html", help="HTML output path")
+    p.add_argument("--json-out", help="Also dump the raw collected data to this JSON file")
+    p.add_argument("--from-json", help="Render from a previous --json-out dump (no API calls)")
+    p.add_argument("--workers", type=int, default=8, help="Parallel image queries")
+    p.add_argument("-q", "--quiet", action="store_true", help="Suppress progress output")
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.from_json:
+        with open(args.from_json, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        meta, images = payload["meta"], payload["images"]
+    else:
+        if not (args.project and args.location and args.repository) and not args.image_uri:
+            parser.error("--project, --location and --repository are required "
+                         "(or use --image-uri / --from-json)")
+        token = resolve_token(args)
+        scan_project = args.scan_project or args.project
+        if not scan_project:
+            parser.error("--scan-project (or --project) is required to query occurrences")
+
+        explicit = bool(args.image_uri)
+        if explicit:
+            images = [image_record(u) for u in args.image_uri]
+        else:
+            if not args.quiet:
+                print(f"Listing images in {args.location}/{args.repository} ...", file=sys.stderr)
+            images = list_images(args.project, args.location, args.repository, token)
+
+        if args.image:
+            wanted = set(args.image)
+            images = [i for i in images
+                      if i["name"] in wanted or i["name"].split("/")[-1] in wanted]
+        if args.tagged_only:
+            images = [i for i in images if i["tags"]]
+
+        latest_only = not (args.all_digests or explicit)
+        if latest_only:
+            before = len(images)
+            images = dedupe_latest(images, args.prefer_tag)
+            if not args.quiet and before != len(images):
+                print(f"Latest version only: {before} digests -> {len(images)} images.",
+                      file=sys.stderr)
+        images.sort(key=lambda i: (i["name"], i["upload_time"]))
+        if args.max_images:
+            images = images[:args.max_images]
+
+        if not images:
+            print("No images matched.", file=sys.stderr)
+            return 2
+        if not args.quiet:
+            print(f"{len(images)} image digest(s) to query.", file=sys.stderr)
+
+        images = collect(images, scan_project, token, args.workers, args.quiet)
+        meta = {
+            "project": args.project or "(explicit URIs)",
+            "location": args.location or "-",
+            "repository": args.repository or "(explicit URIs)",
+            "scan_project": scan_project,
+            "latest_only": latest_only,
+            "prefer_tag": args.prefer_tag,
+            "generated_at": _dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+        }
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as fh:
+                json.dump({"meta": meta, "images": images}, fh, indent=2)
+            if not args.quiet:
+                print(f"Raw data written to {args.json_out}", file=sys.stderr)
+
+    if args.min_severity:
+        limit = SEV_RANK[args.min_severity]
+        for img in images:
+            img["vulns"] = [v for v in img["vulns"]
+                            if SEV_RANK.get(v["severity"], 99) <= limit]
+
+    with open(args.output, "w", encoding="utf-8") as fh:
+        fh.write(render_html(meta, images, args.include_fixable))
+
+    unfix = sum(1 for i in images for v in i["vulns"] if not v["fix_available"])
+    errs = sum(1 for i in images if i.get("error"))
+    print(f"Report written to {os.path.abspath(args.output)} "
+          f"({len(images)} images, {unfix} unfixable findings"
+          + (f", {errs} image(s) failed" if errs else "") + ")", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except ApiError as exc:
+        print(f"API error: {exc}", file=sys.stderr)
+        sys.exit(1)
