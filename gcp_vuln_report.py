@@ -237,20 +237,33 @@ def dedupe_latest(images: list, prefer_tag: str = "") -> list:
 # --------------------------------------------------------------------------- #
 # Vulnerability retrieval
 # --------------------------------------------------------------------------- #
-def fix_available(vuln: dict) -> bool:
-    """True if a fix exists for this finding, False if it is unfixable."""
-    issues = vuln.get("packageIssue") or []
-    for pi in issues:
-        if "fixAvailable" in pi:
-            if pi["fixAvailable"]:
-                return True
-        else:
-            kind = (pi.get("fixedVersion") or {}).get("kind")
-            if kind and kind != "MAXIMUM":
-                return True
-    if issues:
-        return False
-    return bool(vuln.get("fixAvailable"))
+def issue_fix_state(pi: dict, vuln: dict):
+    """Fix state of ONE affected package, matching what the console shows per row.
+
+    Returns (fix_available, fixed_version, basis). Order matters:
+
+    * fixedVersion.kind == MAXIMUM is Grafeas' explicit "no known fix" sentinel and
+      WINS over packageIssue.fixAvailable. The two disagree in real data - typically
+      when the upstream fix only landed in a later distro release, so there is no
+      fixed package for the release this image is built on. The console follows
+      MAXIMUM; trusting fixAvailable there is what makes a finding look fixable
+      when the console says it is not.
+    * MINIMUM / VERSION_KIND_UNSPECIFIED are sentinels, not real versions, so they
+      never count as a fix on their own.
+    """
+    fixed = pi.get("fixedVersion") or {}
+    kind = (fixed.get("kind") or "").upper()
+    name = fixed.get("fullName") or fixed.get("name") or ""
+    if kind == "MAXIMUM":
+        return False, "", "fixedVersion.kind=MAXIMUM"
+    if "fixAvailable" in pi:
+        return bool(pi["fixAvailable"]), (name if pi["fixAvailable"] else ""), \
+            "packageIssue.fixAvailable"
+    if kind == "NORMAL" or (name and kind not in ("MINIMUM", "VERSION_KIND_UNSPECIFIED")):
+        return True, name, "fixedVersion"
+    if "fixAvailable" in vuln:
+        return bool(vuln["fixAvailable"]), name, "vulnerability.fixAvailable"
+    return False, "", "no fix information"
 
 
 def norm_sev(value) -> str:
@@ -258,49 +271,90 @@ def norm_sev(value) -> str:
     return v if v in SEV_RANK else UNKNOWN_SEV
 
 
-def parse_occurrence(occ: dict) -> dict:
+def parse_occurrence(occ: dict) -> list:
+    """Flatten one occurrence into ONE ROW PER AFFECTED PACKAGE.
+
+    An occurrence's packageIssue[] can hold several packages with different fix
+    states. Collapsing them to a single row (and OR-ing the fix flag across them)
+    both loses packages and mislabels unfixable ones as fixable - the console
+    lists each affected package separately, so the report must too.
+    """
     vuln = occ.get("vulnerability") or {}
     issues = vuln.get("packageIssue") or []
-    first = issues[0] if issues else {}
     note = occ.get("noteName", "")
     cve = note.split("/")[-1] if note else (vuln.get("shortDescription") or "UNKNOWN")
-    affected = first.get("affectedVersion") or {}
-    fixed = first.get("fixedVersion") or {}
     urls = [u.get("url") for u in (vuln.get("relatedUrls") or []) if u.get("url")]
-    return {
+    base = {
         "cve": cve,
-        "severity": norm_sev(vuln.get("effectiveSeverity") or vuln.get("severity")),
-        "raw_severity": norm_sev(vuln.get("severity")),
         "cvss": vuln.get("cvssScore"),
-        "package": first.get("affectedPackage", ""),
-        "package_type": first.get("packageType", ""),
-        "installed_version": affected.get("fullName") or affected.get("name", ""),
-        "fixed_version": "" if fixed.get("kind") == "MAXIMUM" else (
-            fixed.get("fullName") or fixed.get("name") or ""),
-        "fix_available": fix_available(vuln),
         "description": (vuln.get("shortDescription") or "").strip(),
         "urls": urls[:3],
+        "occurrence": occ.get("name", ""),
+        "update_time": occ.get("updateTime") or occ.get("createTime") or "",
     }
+    vuln_sev = vuln.get("effectiveSeverity") or vuln.get("severity")
+
+    if not issues:
+        fix = bool(vuln.get("fixAvailable"))
+        return [dict(base, severity=norm_sev(vuln_sev), raw_severity=norm_sev(vuln.get("severity")),
+                     package="", package_type="", installed_version="", fixed_version="",
+                     fix_available=fix, fix_basis="vulnerability.fixAvailable",
+                     affected_cpe="", fixed_cpe="", cpe_mismatch=False)]
+
+    rows = []
+    for pi in issues:
+        fix, fixed_version, basis = issue_fix_state(pi, vuln)
+        affected = pi.get("affectedVersion") or {}
+        affected_cpe = pi.get("affectedCpeUri", "")
+        fixed_cpe = pi.get("fixedCpeUri", "")
+        rows.append(dict(
+            base,
+            severity=norm_sev(pi.get("effectiveSeverity") or vuln_sev),
+            raw_severity=norm_sev(vuln.get("severity")),
+            package=pi.get("affectedPackage", ""),
+            package_type=pi.get("packageType", ""),
+            installed_version=affected.get("fullName") or affected.get("name", ""),
+            fixed_version=fixed_version,
+            fix_available=fix,
+            fix_basis=basis,
+            affected_cpe=affected_cpe,
+            fixed_cpe=fixed_cpe,
+            # a "fix" published against a different distro release does not apply here
+            cpe_mismatch=bool(fix and fixed_cpe and affected_cpe and fixed_cpe != affected_cpe),
+        ))
+    return rows
 
 
-def fetch_vulns_for_image(scan_project: str, image_uri: str, token: str) -> list:
+def fetch_vulns_for_image(scan_project: str, image_uri: str, token: str,
+                          raw_sink: list = None) -> list:
     """All VULNERABILITY occurrences attached to one image digest."""
     resource_url = image_uri if image_uri.startswith("https://") else "https://" + image_uri
     flt = 'kind="VULNERABILITY" AND resourceUrl="' + resource_url + '"'
     url = f"{CA_HOST}/projects/{scan_project}/occurrences"
     seen = {}
     for occ in paged(url, token, {"filter": flt}, "occurrences", page_size=1000):
-        rec = parse_occurrence(occ)
-        key = rec["cve"] + "|" + rec["package"] + "|" + rec["installed_version"]
-        if key not in seen:
-            seen[key] = rec
+        if raw_sink is not None:
+            raw_sink.append({"image": image_uri, "occurrence": occ})
+        for rec in parse_occurrence(occ):
+            key = rec["cve"] + "|" + rec["package"] + "|" + rec["installed_version"]
+            prev = seen.get(key)
+            # Duplicate occurrences for the same CVE+package do occur (rescans,
+            # note migrations). Keep the most recently updated one; if they carry
+            # the same timestamp, keep the unfixable one so nothing is hidden.
+            if (prev is None
+                    or rec["update_time"] > prev["update_time"]
+                    or (rec["update_time"] == prev["update_time"]
+                        and prev["fix_available"] and not rec["fix_available"])):
+                seen[key] = rec
     return sorted(
         seen.values(),
-        key=lambda r: (SEV_RANK.get(r["severity"], 99), -(r["cvss"] or 0), r["cve"]),
+        key=lambda r: (SEV_RANK.get(r["severity"], 99), -(r["cvss"] or 0),
+                       r["cve"], r["package"]),
     )
 
 
-def collect(images: list, scan_project: str, token: str, workers: int, quiet: bool) -> list:
+def collect(images: list, scan_project: str, token: str, workers: int, quiet: bool,
+            raw_sink: list = None) -> list:
     results = []
     total = len(images)
     done = 0
@@ -308,7 +362,7 @@ def collect(images: list, scan_project: str, token: str, workers: int, quiet: bo
     def work(img):
         rec = dict(img)
         try:
-            rec["vulns"] = fetch_vulns_for_image(scan_project, img["uri"], token)
+            rec["vulns"] = fetch_vulns_for_image(scan_project, img["uri"], token, raw_sink)
             rec["error"] = None
         except ApiError as exc:
             rec["vulns"] = []
@@ -375,6 +429,8 @@ input[type=search]{padding:7px 10px;border:1px solid var(--line);border-radius:6
 min-width:280px;font-size:13px}
 label.chk{font-size:13px;color:var(--muted);cursor:pointer;user-select:none}
 .clean{color:#2b7a3f;font-weight:600}
+.warn{color:#8a5a00}
+.advisory{border-left:4px solid #b8860b;font-size:13px;color:#4a4a4a}
 .hidden{display:none}
 a{color:#2159a5}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
@@ -449,15 +505,21 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
         if vulns:
             detail = ['<table><tr><th>Severity</th><th>CVE</th><th class="num">CVSS</th>'
                       '<th>Package</th><th>Installed version</th><th>Type</th>'
-                      + ('<th>Fixed in</th>' if include_fixable else '')
+                      + ('<th>Fix</th>' if include_fixable else '')
                       + '<th>Summary</th></tr>']
             for v in vulns:
                 link = (f'<a href="{e(v["urls"][0])}" target="_blank" '
                         f'rel="noopener">{e(v["cve"])}</a>') if v["urls"] else e(v["cve"])
                 fixcell = ""
                 if include_fixable:
-                    fixcell = (f'<td>{e(v["fixed_version"]) or "yes"}</td>'
-                               if v["fix_available"] else '<td>-</td>')
+                    if not v["fix_available"]:
+                        fixcell = f'<td>no fix<div class="tags">{e(v.get("fix_basis", ""))}</div></td>'
+                    else:
+                        note = ('<div class="tags warn">fix published for a different '
+                                'CPE/distro release</div>') if v.get("cpe_mismatch") else ""
+                        fixcell = (f'<td>{e(v["fixed_version"]) or "yes"}'
+                                   f'<div class="tags">{e(v.get("fix_basis", ""))}</div>'
+                                   f'{note}</td>')
                 detail.append(
                     f'<tr><td><span class="pill {v["severity"]}">{v["severity"]}</span></td>'
                     f'<td>{link}</td>'
@@ -482,6 +544,16 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
             f'{len(vulns)} finding(s) {badge}</summary>'
             f'<div class="tags uri">{uri_cell}{uploaded}</div>{body}</details>'
         )
+
+    mismatch = sum(1 for i in images for v in i["vulns"] if v.get("cpe_mismatch"))
+    advisory = ""
+    if mismatch and not include_fixable:
+        advisory = (
+            '<div class="card advisory"><b>%d finding(s)</b> were classified as fixable '
+            'only because GCP reported a fixed version against a different CPE / distro '
+            'release than the one this image is built on, so they are excluded above. '
+            'If the console shows them as "no fix available", re-run with '
+            '<code>--include-fixable</code> to inspect them.</div>' % mismatch)
 
     kpis = "".join(
         f'<div class="kpi"><span>{s}</span><b class="pill {s}" '
@@ -519,6 +591,7 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
   <div class="kpi"><span>Total</span><b>{grand}</b></div>
   <div class="kpi"><span>Images</span><b>{len(images)}</b></div>
 </div></div>
+{advisory}
 
 <div class="card">
   <div class="filterbar">
@@ -589,6 +662,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("-o", "--output", default="vulnerability-report.html", help="HTML output path")
     p.add_argument("--json-out", help="Also dump the raw collected data to this JSON file")
+    p.add_argument("--explain", metavar="CVE",
+                   help="Print the untouched occurrence JSON for this CVE (repeat the run with "
+                        "--image to narrow it down) so it can be compared against the console")
+    p.add_argument("--raw-out", help="Dump every raw occurrence exactly as the API returned it")
     p.add_argument("--from-json", help="Render from a previous --json-out dump (no API calls)")
     p.add_argument("--workers", type=int, default=8, help="Parallel image queries")
     p.add_argument("-q", "--quiet", action="store_true", help="Suppress progress output")
@@ -644,7 +721,30 @@ def main(argv=None) -> int:
         if not args.quiet:
             print(f"{len(images)} image digest(s) to query.", file=sys.stderr)
 
-        images = collect(images, scan_project, token, args.workers, args.quiet)
+        raw_sink = [] if (args.explain or args.raw_out) else None
+        images = collect(images, scan_project, token, args.workers, args.quiet, raw_sink)
+
+        if raw_sink is not None:
+            if args.raw_out:
+                with open(args.raw_out, "w", encoding="utf-8") as fh:
+                    json.dump(raw_sink, fh, indent=2)
+                print(f"{len(raw_sink)} raw occurrence(s) written to {args.raw_out}",
+                      file=sys.stderr)
+            if args.explain:
+                needle = args.explain.upper()
+                hits = [r for r in raw_sink
+                        if needle in json.dumps(r.get("occurrence", {})).upper()]
+                print(f"\n=== {len(hits)} raw occurrence(s) matching {args.explain} ===")
+                for hit in hits:
+                    print("\n--- " + hit["image"])
+                    print(json.dumps(hit["occurrence"], indent=2))
+                    for row in parse_occurrence(hit["occurrence"]):
+                        if needle in row["cve"].upper():
+                            print(f'    -> package={row["package"]!r} '
+                                  f'fix_available={row["fix_available"]} '
+                                  f'basis={row["fix_basis"]} '
+                                  f'cpe_mismatch={row["cpe_mismatch"]}')
+                print()
         meta = {
             "project": args.project or "(explicit URIs)",
             "location": args.location or "-",
