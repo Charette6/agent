@@ -1,7 +1,3 @@
-python confluence_rollup.py --page <pageId> --dry-run --save-html preview.xml --csv pending.csv
-
-python confluence_rollup.py --page <your-page-id> --dry-run --csv pending.csv
-
 #!/usr/bin/env python3
 """
 Confluence compliance roll-up (Confluence Server / Data Center, REST API v1).
@@ -291,6 +287,10 @@ def parse_requirements(storage: str, pending_values: list, cfg) -> tuple:
 # Rendering the result cell (Confluence storage format)
 # --------------------------------------------------------------------------------------
 
+GREY = "rgb(122,134,154)"      # Confluence's standard subtle grey
+SEPARATOR = " · "         # middot
+
+
 def status_macro(colour: str, title: str) -> str:
     return ('<ac:structured-macro ac:name="' + MACRO_STATUS + '">'
             '<ac:parameter ac:name="colour">' + colour + '</ac:parameter>'
@@ -298,34 +298,84 @@ def status_macro(colour: str, title: str) -> str:
             '</ac:structured-macro>')
 
 
+def grey(markup: str) -> str:
+    return '<span style="color: ' + GREY + ';">' + markup + "</span>"
+
+
+def expand_macro(title: str, body: str) -> str:
+    return ('<ac:structured-macro ac:name="expand">'
+            '<ac:parameter ac:name="title">' + esc(title) + "</ac:parameter>"
+            "<ac:rich-text-body>" + body + "</ac:rich-text-body>"
+            "</ac:structured-macro>")
+
+
+def shorten(text: str, width: int) -> str:
+    return text if len(text) <= width else text[:width - 1].rstrip() + "…"
+
+
+def render_items(items: list, cfg) -> str:
+    """One paragraph per requirement: bold ID, then the text, comment on a quiet second line."""
+    out = []
+    for req in items:
+        if req.ident:
+            line = "<strong>" + esc(req.ident) + "</strong>&#160;&#160;" + esc(req.text)
+        else:
+            line = esc(req.text)
+        if req.comment and cfg.include_comments:
+            line += "<br />" + grey(esc(req.comment))
+        out.append("<p>" + line + "</p>")
+    return "".join(out)
+
+
+def render_compact(items: list) -> str:
+    """Identifiers only, comma separated - for a narrow column you scan rather than read."""
+    labels = [esc(r.ident) if r.ident else esc(shorten(r.text, 40)) for r in items]
+    return "<p>" + ", ".join(labels) + "</p>"
+
+
+def footer(result: RowResult, n: int, cfg) -> str:
+    if not cfg.show_timestamp:
+        return ""
+    bits = []
+    if result.total:
+        bits.append("%d of %d open" % (n, result.total) if n else "%d requirements, none open" % result.total)
+    bits.append("checked " + datetime.now().strftime("%d %b %Y, %H:%M"))
+    return "<p>" + grey(esc(SEPARATOR.join(bits))) + "</p>"
+
+
 def render_cell(result: RowResult, cfg) -> str:
     if result.error:
         return ("<p>" + status_macro("Red", "ERROR") + "</p>"
-                "<p><em>" + esc(result.error) + "</em></p>")
+                "<p>" + grey(esc(result.error)) + "</p>")
 
     n = len(result.pending)
-    if n == 0:
-        body = "<p>" + status_macro("Green", "NONE PENDING") + "</p>"
-    else:
-        colour = "Red" if n >= cfg.red_threshold else "Yellow"
-        items = result.pending[:cfg.max_items]
-        lis = []
-        for req in items:
-            line = esc(req.label())
-            if req.comment and cfg.include_comments:
-                line += " <em>(" + esc(req.comment) + ")</em>"
-            lis.append("<li>" + line + "</li>")
-        more = ""
-        if n > len(items):
-            more = "<p><em>...and " + str(n - len(items)) + " more</em></p>"
-        body = ("<p>" + status_macro(colour, str(n) + " PENDING") + "</p>"
-                "<ul>" + "".join(lis) + "</ul>" + more)
 
-    if cfg.show_timestamp:
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-        scope = (" of " + str(result.total)) if result.total else ""
-        body += "<p><sub>checked " + esc(stamp) + esc(scope) + "</sub></p>"
-    return body
+    # No status column recognised - say so rather than implying a clean bill of health.
+    if result.total == 0:
+        return ("<p>" + status_macro("Grey", "NO DATA") + "</p>"
+                "<p>" + grey("No requirements table recognised on this page.") + "</p>")
+
+    if n == 0:
+        return "<p>" + status_macro("Green", "ALL CLEAR") + "</p>" + footer(result, 0, cfg)
+
+    colour = "Red" if n >= cfg.red_threshold else "Yellow"
+    lozenge = "<p>" + status_macro(colour, "%d PENDING" % n) + "</p>"
+
+    items = result.pending[:cfg.max_items]
+    hidden = n - len(items)
+
+    if cfg.layout == "compact":
+        body = render_compact(items)
+    else:
+        body = render_items(items, cfg)
+
+    if hidden:
+        body += "<p>" + grey(esc("+ %d more" % hidden)) + "</p>"
+
+    if cfg.layout == "expand":
+        body = expand_macro("Show %d pending" % len(items), body)
+
+    return lozenge + body + footer(result, n, cfg)
 
 
 def set_cell_html(cell, markup: str) -> None:
@@ -358,6 +408,14 @@ def run(cfg) -> int:
 
     cf = Confluence(cfg.base_url, token=cfg.token, user=cfg.user, password=cfg.password,
                     verify=verify, timeout=cfg.timeout)
+
+    if cfg.whoami:
+        me = cf._call("GET", "/rest/api/user/current").json()
+        print("Connected to %s" % cf.base)
+        print("Authenticated as: %s (%s)" % (me.get("displayName", "?"),
+                                             me.get("username") or me.get("userKey", "?")))
+        if not cfg.page:
+            return 0
 
     page = cf.page_by_id(cfg.page) if cfg.page.isdigit() else cf.resolve_href(cfg.page, "")
     space = page["space"]["key"]
@@ -470,7 +528,9 @@ def run(cfg) -> int:
 def parse_args(argv: list) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--page", required=True, help="Consolidated page: numeric ID or full URL")
+    p.add_argument("--page", help="Consolidated page: numeric ID or full URL")
+    p.add_argument("--whoami", action="store_true",
+                   help="Verify connectivity and credentials, then continue (or exit if no --page)")
     p.add_argument("--base-url", default=os.getenv("CONFLUENCE_BASE_URL", ""),
                    help="e.g. https://confluence.example.com (env CONFLUENCE_BASE_URL)")
     p.add_argument("--token", default=os.getenv("CONFLUENCE_TOKEN", ""), help="env CONFLUENCE_TOKEN")
@@ -490,9 +550,16 @@ def parse_args(argv: list) -> argparse.Namespace:
     p.add_argument("--id-headers", nargs="+", default=ID_HEADERS)
     p.add_argument("--comment-headers", nargs="+", default=COMMENT_HEADERS)
 
+    p.add_argument("--layout", choices=["list", "compact", "expand"], default="list",
+                   help="list: one block per requirement (default). "
+                        "compact: IDs on a single line. "
+                        "expand: collapsed behind a click, lozenge stays visible")
     p.add_argument("--max-items", type=int, default=25, help="Max requirements listed per cell")
     p.add_argument("--red-threshold", type=int, default=5, help="Pending count that turns the lozenge red")
-    p.add_argument("--include-comments", action="store_true", help="Append the comment column to each item")
+    p.add_argument("--no-comments", dest="include_comments", action="store_false",
+                   help="Omit the source comment under each requirement")
+    p.add_argument("--include-comments", dest="include_comments", action="store_true",
+                   help=argparse.SUPPRESS)          # kept for compatibility; comments are on by default
     p.add_argument("--no-timestamp", dest="show_timestamp", action="store_false")
 
     p.add_argument("--insecure", action="store_true", help="Skip TLS verification (internal CA)")
@@ -500,6 +567,8 @@ def parse_args(argv: list) -> argparse.Namespace:
     p.add_argument("--timeout", type=int, default=30)
 
     cfg = p.parse_args(argv)
+    if not cfg.page and not cfg.whoami:
+        p.error("--page is required (or use --whoami on its own to test credentials)")
     if not cfg.base_url:
         p.error("--base-url (or CONFLUENCE_BASE_URL) is required")
     if not cfg.token and not cfg.user:
