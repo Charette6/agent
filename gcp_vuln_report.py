@@ -1,14 +1,3 @@
-TOKEN="$(gcloud auth print-access-token)"
-PROJECT="your-project"; LOCATION="europe-west1"; REPO="apps"
-IMAGE="payments-api"; DIGEST="sha256:REPLACE_ME"; CVE="CVE-2024-XXXXX"
-IMG="${LOCATION}-docker.pkg.dev/${PROJECT}/${REPO}/${IMAGE}@${DIGEST}"
-
-curl -s -G -H "Authorization: Bearer $TOKEN" "https://containeranalysis.googleapis.com/v1/projects/${PROJECT}/occurrences" --data-urlencode "filter=kind=\"VULNERABILITY\" AND resourceUrl=\"https://${IMG}\"" --data-urlencode "pageSize=1000" -o occurrences.json; echo "saved occurrences.json"
-
-
-gcloud artifacts docker images list-vulnerabilities "${IMG}" --project "${PROJECT}" --format=json > console-view.json; echo "saved console-view.json"
-
-
 #!/usr/bin/env python3
 """
 gcp_vuln_report.py
@@ -249,42 +238,27 @@ def dedupe_latest(images: list, prefer_tag: str = "") -> list:
 # Vulnerability retrieval
 # --------------------------------------------------------------------------- #
 def issue_fix_state(pi: dict, vuln: dict):
-    """Fix state of ONE affected package, matching what the console shows per row.
+    """Fix state of ONE affected package. Returns (fix_available, fixed_version, basis).
 
-    Returns (fix_available, fixed_version, basis). Order matters:
+    `packageIssue.fixAvailable == true` is the SOLE authority, confirmed against
+    real Artifact Analysis data:
 
-    * fixedVersion.kind == MAXIMUM is Grafeas' explicit "no known fix" sentinel and
-      WINS over packageIssue.fixAvailable. The two disagree in real data - typically
-      when the upstream fix only landed in a later distro release, so there is no
-      fixed package for the release this image is built on. The console follows
-      MAXIMUM; trusting fixAvailable there is what makes a finding look fixable
-      when the console says it is not.
-    * MINIMUM / VERSION_KIND_UNSPECIFIED are sentinels, not real versions, so they
-      never count as a fix on their own.
+    * GCP always populates fixedVersion / fixedCpeUri / fixedPackage - even for
+      findings with NO fix - so the presence of a fixedVersion (any kind, including
+      NORMAL with a real version string) is NOT evidence that a fix applies. Only
+      fixAvailable distinguishes the two, and the console shows "Fix available"
+      exactly when it is true.
+    * proto3 JSON omits default values, so `fixAvailable: false` is not serialised
+      at all - the key is simply absent. `is True` treats both absent and false as
+      "no fix", which is what we want.
+    * The occurrence-level vulnerability.fixAvailable is an OR across every package
+      in the occurrence, so it is never consulted here per package.
     """
     fixed = pi.get("fixedVersion") or {}
-    kind = (fixed.get("kind") or "").upper()
     name = fixed.get("fullName") or fixed.get("name") or ""
-
-    # Explicit "no known fix" sentinel beats everything else.
-    if kind == "MAXIMUM":
-        return False, "", "fixedVersion.kind=MAXIMUM"
-
-    # proto3 JSON omits default values, so `fixAvailable: false` is NOT serialised -
-    # the key is simply absent. Absent therefore means false, not "unknown", and
-    # testing `"fixAvailable" in pi` only ever detects the true case.
-    explicit = pi.get("fixAvailable")
-    if explicit is True:
-        return True, name, "packageIssue.fixAvailable=true"
-    if kind == "NORMAL" and name:
-        return True, name, "fixedVersion=" + name
-    if explicit is False:
-        return False, "", "packageIssue.fixAvailable=false"
-
-    # No per-package evidence of a fix. Deliberately NOT falling back to
-    # vulnerability.fixAvailable: that flag is an OR across every package in the
-    # occurrence, so a single fixable sibling would mark this package fixable too.
-    return False, "", "no per-package fix evidence"
+    if pi.get("fixAvailable") is True:
+        return True, name, "fixAvailable=true"
+    return False, "", "fixAvailable!=true"
 
 
 def norm_sev(value) -> str:
@@ -316,11 +290,11 @@ def parse_occurrence(occ: dict) -> list:
     vuln_sev = vuln.get("effectiveSeverity") or vuln.get("severity")
 
     if not issues:
-        fix = bool(vuln.get("fixAvailable"))
+        fix = vuln.get("fixAvailable") is True
         return [dict(base, severity=norm_sev(vuln_sev), raw_severity=norm_sev(vuln.get("severity")),
                      package="", package_type="", installed_version="", fixed_version="",
-                     fix_available=fix, fix_basis="vulnerability.fixAvailable",
-                     affected_cpe="", fixed_cpe="", cpe_mismatch=False)]
+                     fix_available=fix, fix_basis="fixAvailable=true" if fix else "fixAvailable!=true",
+                     affected_cpe="", fixed_cpe="")]
 
     rows = []
     for pi in issues:
@@ -340,8 +314,6 @@ def parse_occurrence(occ: dict) -> list:
             fix_basis=basis,
             affected_cpe=affected_cpe,
             fixed_cpe=fixed_cpe,
-            # a "fix" published against a different distro release does not apply here
-            cpe_mismatch=bool(fix and fixed_cpe and affected_cpe and fixed_cpe != affected_cpe),
         ))
     return rows
 
@@ -546,7 +518,6 @@ min-width:280px;font-size:13px}
 label.chk{font-size:13px;color:var(--muted);cursor:pointer;user-select:none}
 .clean{color:#2b7a3f;font-weight:600}
 .warn{color:#8a5a00}
-.advisory{border-left:4px solid #b8860b;font-size:13px;color:#4a4a4a}
 .stalebox{border-left:4px solid #8b1a1a;font-size:13px;color:#4a4a4a}
 .stale{background:#8b1a1a}.fresh{background:#2b7a3f}.unknownscan{background:#6b7280}
 .hidden{display:none}
@@ -656,11 +627,8 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
                     if not v["fix_available"]:
                         fixcell = f'<td>no fix<div class="tags">{e(v.get("fix_basis", ""))}</div></td>'
                     else:
-                        note = ('<div class="tags warn">fix published for a different '
-                                'CPE/distro release</div>') if v.get("cpe_mismatch") else ""
                         fixcell = (f'<td>{e(v["fixed_version"]) or "yes"}'
-                                   f'<div class="tags">{e(v.get("fix_basis", ""))}</div>'
-                                   f'{note}</td>')
+                                   f'<div class="tags">{e(v.get("fix_basis", ""))}</div></td>')
                 detail.append(
                     f'<tr><td><span class="pill {v["severity"]}">{v["severity"]}</span></td>'
                     f'<td>{link}</td>'
@@ -687,7 +655,6 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
         )
 
     stale_imgs = [i for i in images if (i.get("scan") or {}).get("stale")]
-    mismatch = sum(1 for i in images for v in i["vulns"] if v.get("cpe_mismatch"))
     advisory = ""
     if stale_imgs:
         advisory += (
@@ -701,13 +668,6 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
                "<br>".join(html.escape(i["name"]) + " - last scan " +
                            html.escape((i["scan"].get("last_scan_time") or "?")[:10])
                            for i in stale_imgs[:12])))
-    if mismatch and not include_fixable:
-        advisory = (
-            '<div class="card advisory"><b>%d finding(s)</b> were classified as fixable '
-            'only because GCP reported a fixed version against a different CPE / distro '
-            'release than the one this image is built on, so they are excluded above. '
-            'If the console shows them as "no fix available", re-run with '
-            '<code>--include-fixable</code> to inspect them.</div>' % mismatch)
 
     kpis = "".join(
         f'<div class="kpi"><span>{s}</span><b class="pill {s}" '
@@ -779,9 +739,11 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
 {''.join(blocks)}
 
 <div class="card"><b style="font-size:13px">Classification basis</b>
-<div class="tags" style="margin:4px 0 8px">Which API field decided each finding's fix
-state. <code>no per-package fix evidence</code> means the package carried neither
-<code>fixAvailable</code> nor a concrete <code>fixedVersion</code>.</div>
+<div class="tags" style="margin:4px 0 8px">A finding is fixable only when
+<code>packageIssue.fixAvailable == true</code> - the same rule the Cloud Console
+uses. <code>fixedVersion</code>, <code>fixedCpeUri</code> and
+<code>fixedPackage</code> are populated by GCP even for unfixable findings, so
+they are ignored for classification.</div>
 <table><tr><th>Fix state</th><th>Deciding field</th><th class="num">Findings</th></tr>
 {basis_rows}</table></div>
 
@@ -922,7 +884,10 @@ def main(argv=None) -> int:
                             print(f'    -> package={row["package"]!r} '
                                   f'fix_available={row["fix_available"]} '
                                   f'basis={row["fix_basis"]} '
-                                  f'cpe_mismatch={row["cpe_mismatch"]} '
+                                  f'installed={row["installed_version"]!r} '
+                                  f'fixed={row["fixed_version"]!r} '
+                                  f'affected_cpe={row["affected_cpe"]} '
+                                  f'fixed_cpe={row["fixed_cpe"]} '
                                   f'occurrence_updated={row["update_time"]}')
 
                     note = fetch_note_for_occurrence(hit["occurrence"].get("name", ""), token)
