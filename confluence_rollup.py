@@ -1,3 +1,7 @@
+python confluence_rollup.py --page <pageId> --dry-run --save-html preview.xml --csv pending.csv
+
+python confluence_rollup.py --page <your-page-id> --dry-run --csv pending.csv
+
 #!/usr/bin/env python3
 """
 Confluence compliance roll-up (Confluence Server / Data Center, REST API v1).
