@@ -4,8 +4,9 @@ Confluence compliance roll-up (Confluence Server / Data Center, REST API v1).
 
 Reads a "consolidated" Confluence page that contains a table with one link per row
 pointing at a requirements page. For each linked page it parses the requirements
-table(s), collects every requirement whose status is Pending, and writes them back
-into an extra column on the consolidated page (creating the column if needed).
+table(s), collects every requirement that is still open (Pending or PIR), and copies
+the requirement cell and its status cell - with their original formatting intact -
+into an extra column on the consolidated page.
 
 Re-running the script overwrites that column, so it is safe to schedule.
 
@@ -14,6 +15,7 @@ Re-running the script overwrites that column, so it is safe to schedule.
     set CONFLUENCE_BASE_URL=https://confluence.example.com
     set CONFLUENCE_TOKEN=<personal access token>     (or CONFLUENCE_USER + CONFLUENCE_PASSWORD)
 
+    python confluence_rollup.py --whoami
     python confluence_rollup.py --page 123456789 --dry-run
     python confluence_rollup.py --page "https://confluence.example.com/display/SPACE/Roll-up"
 """
@@ -43,13 +45,12 @@ from urllib3.util.retry import Retry
 
 REQUIREMENT_HEADERS = ["requirement", "control", "description", "item", "check"]
 STATUS_HEADERS = ["status", "compliance", "compliant", "comply", "result"]
-ID_HEADERS = ["id", "ref", "no", "no.", "#", "req id", "req#", "reference"]
-COMMENT_HEADERS = ["comment", "comments", "remark", "remarks", "note", "notes", "justification"]
 
-PENDING_VALUES = ["pending"]          # statuses treated as "still open"
+OPEN_VALUES = ["Pending", "PIR"]      # statuses treated as still open
 RESULT_COLUMN = "Pending Requirements"
 
 MACRO_STATUS = "status"               # Confluence status macro (the coloured lozenge)
+GREY = "rgb(122,134,154)"             # Confluence's standard subtle grey
 
 
 # --------------------------------------------------------------------------------------
@@ -105,6 +106,35 @@ def header_index(headers: list, candidates: Iterable) -> Optional[int]:
         if any(c and c in h for c in cands):
             return i
     return None
+
+
+def inner_markup(cell, page_title: str = "", space_key: str = "") -> str:
+    """
+    The cell's contents as storage-format markup, preserving paragraphs, line breaks,
+    bullet lists, formatting and macros exactly as authored on the source page.
+
+    Two things are rewritten on the way out:
+      - ac:macro-id is dropped, so copied macros do not collide with the originals
+      - ri:attachment gains an ri:page pointing back at the source page, so images and
+        file links keep resolving once they live on a different page
+    """
+    clone = BeautifulSoup(str(cell), "html.parser")
+    root = clone.find(["td", "th"]) or clone
+
+    for tag in root.find_all(True):
+        if tag.has_attr("ac:macro-id"):
+            del tag["ac:macro-id"]
+
+    if page_title:
+        for att in root.find_all("ri:attachment"):
+            if not att.find("ri:page"):
+                ref = clone.new_tag("ri:page")
+                ref["ri:content-title"] = page_title
+                if space_key:
+                    ref["ri:space-key"] = space_key
+                att.append(ref)
+
+    return "".join(str(c) for c in root.contents).strip()
 
 
 # --------------------------------------------------------------------------------------
@@ -220,13 +250,10 @@ class Confluence:
 
 @dataclass
 class Requirement:
-    ident: str
-    text: str
-    status: str
-    comment: str = ""
-
-    def label(self) -> str:
-        return (self.ident + " - " + self.text) if self.ident else self.text
+    markup: str          # requirement cell, storage format, exactly as authored
+    text: str            # same cell flattened, for logging and CSV
+    status: str          # status as plain text, e.g. "Pending"
+    status_markup: str   # status cell, storage format (keeps the original lozenge colour)
 
 
 @dataclass
@@ -234,15 +261,17 @@ class RowResult:
     row_index: int
     title: str = ""
     url: str = ""
-    pending: list = field(default_factory=list)
+    items: list = field(default_factory=list)
     total: int = 0
     error: str = ""
 
 
-def parse_requirements(storage: str, pending_values: list, cfg) -> tuple:
-    """Return (pending requirements, total requirement rows seen) for one page body."""
-    soup = BeautifulSoup(storage, "html.parser")
-    pending_set = set(norm(v) for v in pending_values)
+def parse_requirements(page: dict, open_values: list, cfg) -> tuple:
+    """Return (open requirements, total requirement rows seen) for one page."""
+    title = page.get("title", "")
+    space = page.get("space", {}).get("key", "")
+    soup = BeautifulSoup(page["body"]["storage"]["value"], "html.parser")
+    open_set = set(norm(v) for v in open_values)
     found = []
     total = 0
 
@@ -258,27 +287,31 @@ def parse_requirements(storage: str, pending_values: list, cfg) -> tuple:
         i_status = header_index(headers, cfg.status_headers)
         if i_status is None:
             continue                                     # not a requirements table
-        i_req = header_index(headers, cfg.requirement_headers)
-        i_id = header_index(headers, cfg.id_headers)
-        i_comment = header_index(headers, cfg.comment_headers)
-        if i_req is None:
-            i_req = next((i for i in range(len(headers)) if i not in (i_status, i_id)), 0)
+
+        # The requirement column: forced by --requirement-column, else matched on the
+        # header wording, else simply the first column.
+        if cfg.requirement_column:
+            i_req = cfg.requirement_column - 1
+        else:
+            i_req = header_index(headers, cfg.requirement_headers)
+            if i_req is None or i_req == i_status:
+                i_req = 0
 
         for row in rows[rows.index(head_row) + 1:]:
             cells = row_cells(row)
-            if not cells or len(cells) <= i_status:
+            if not cells or len(cells) <= max(i_status, i_req):
                 continue
             status = status_of(cells[i_status])
             if not status:
                 continue
             total += 1
-            if norm(status) not in pending_set:
+            if norm(status) not in open_set:
                 continue
             found.append(Requirement(
-                ident=cell_text(cells[i_id]) if i_id is not None and i_id < len(cells) else "",
-                text=cell_text(cells[i_req]) if i_req < len(cells) else "",
+                markup=inner_markup(cells[i_req], title, space),
+                text=cell_text(cells[i_req]),
                 status=status,
-                comment=cell_text(cells[i_comment]) if i_comment is not None and i_comment < len(cells) else "",
+                status_markup=inner_markup(cells[i_status], title, space),
             ))
     return found, total
 
@@ -286,10 +319,6 @@ def parse_requirements(storage: str, pending_values: list, cfg) -> tuple:
 # --------------------------------------------------------------------------------------
 # Rendering the result cell (Confluence storage format)
 # --------------------------------------------------------------------------------------
-
-GREY = "rgb(122,134,154)"      # Confluence's standard subtle grey
-SEPARATOR = " · "         # middot
-
 
 def status_macro(colour: str, title: str) -> str:
     return ('<ac:structured-macro ac:name="' + MACRO_STATUS + '">'
@@ -313,24 +342,42 @@ def shorten(text: str, width: int) -> str:
     return text if len(text) <= width else text[:width - 1].rstrip() + "…"
 
 
-def render_items(items: list, cfg) -> str:
-    """One paragraph per requirement: bold ID, then the text, comment on a quiet second line."""
+def breakdown(items: list) -> str:
+    """'2 Pending, 1 PIR' - in the order the statuses were first seen."""
+    order, counts = [], {}
+    for req in items:
+        key = req.status
+        if key not in counts:
+            order.append(key)
+            counts[key] = 0
+        counts[key] += 1
+    return ", ".join("%d %s" % (counts[k], k) for k in order)
+
+
+def render_list(items: list) -> str:
+    """Original status lozenge on its own line, then the requirement markup verbatim."""
     out = []
     for req in items:
-        if req.ident:
-            line = "<strong>" + esc(req.ident) + "</strong>&#160;&#160;" + esc(req.text)
-        else:
-            line = esc(req.text)
-        if req.comment and cfg.include_comments:
-            line += "<br />" + grey(esc(req.comment))
-        out.append("<p>" + line + "</p>")
+        out.append("<p>" + (req.status_markup or esc(req.status)) + "</p>")
+        out.append(req.markup or "<p>" + grey("(empty)") + "</p>")
+    return "".join(out)
+
+
+def render_table(items: list, cfg) -> str:
+    """A nested two-column table mirroring the source: requirement | status."""
+    out = ["<table><tbody><tr><th>" + esc(cfg.result_column_requirement) + "</th>"
+           "<th>" + esc(cfg.result_column_status) + "</th></tr>"]
+    for req in items:
+        out.append("<tr><td>" + (req.markup or "") + "</td>"
+                   "<td>" + (req.status_markup or esc(req.status)) + "</td></tr>")
+    out.append("</tbody></table>")
     return "".join(out)
 
 
 def render_compact(items: list) -> str:
-    """Identifiers only, comma separated - for a narrow column you scan rather than read."""
-    labels = [esc(r.ident) if r.ident else esc(shorten(r.text, 40)) for r in items]
-    return "<p>" + ", ".join(labels) + "</p>"
+    """One line per requirement, flattened - for a column you scan rather than read."""
+    lines = ["%s &#8211; %s" % (esc(shorten(r.text, 60)), esc(r.status)) for r in items]
+    return "<p>" + "<br />".join(lines) + "</p>"
 
 
 def footer(result: RowResult, n: int, cfg) -> str:
@@ -338,9 +385,10 @@ def footer(result: RowResult, n: int, cfg) -> str:
         return ""
     bits = []
     if result.total:
-        bits.append("%d of %d open" % (n, result.total) if n else "%d requirements, none open" % result.total)
+        bits.append("%d of %d open" % (n, result.total) if n
+                    else "%d requirements, none open" % result.total)
     bits.append("checked " + datetime.now().strftime("%d %b %Y, %H:%M"))
-    return "<p>" + grey(esc(SEPARATOR.join(bits))) + "</p>"
+    return "<p>" + grey(esc(" · ".join(bits))) + "</p>"
 
 
 def render_cell(result: RowResult, cfg) -> str:
@@ -348,7 +396,7 @@ def render_cell(result: RowResult, cfg) -> str:
         return ("<p>" + status_macro("Red", "ERROR") + "</p>"
                 "<p>" + grey(esc(result.error)) + "</p>")
 
-    n = len(result.pending)
+    n = len(result.items)
 
     # No status column recognised - say so rather than implying a clean bill of health.
     if result.total == 0:
@@ -359,23 +407,28 @@ def render_cell(result: RowResult, cfg) -> str:
         return "<p>" + status_macro("Green", "ALL CLEAR") + "</p>" + footer(result, 0, cfg)
 
     colour = "Red" if n >= cfg.red_threshold else "Yellow"
-    lozenge = "<p>" + status_macro(colour, "%d PENDING" % n) + "</p>"
+    header = "<p>" + status_macro(colour, "%d OPEN" % n) + "</p>"
+    mix = breakdown(result.items)
+    if mix and " " in mix.replace(", ", ""):        # only worth showing when mixed
+        header += "<p>" + grey(esc(mix)) + "</p>"
 
-    items = result.pending[:cfg.max_items]
+    items = result.items[:cfg.max_items]
     hidden = n - len(items)
 
     if cfg.layout == "compact":
         body = render_compact(items)
+    elif cfg.layout == "table":
+        body = render_table(items, cfg)
     else:
-        body = render_items(items, cfg)
+        body = render_list(items)
 
     if hidden:
         body += "<p>" + grey(esc("+ %d more" % hidden)) + "</p>"
 
-    if cfg.layout == "expand":
-        body = expand_macro("Show %d pending" % len(items), body)
+    if cfg.collapse:
+        body = expand_macro("Show %d open" % len(items), body)
 
-    return lozenge + body + footer(result, n, cfg)
+    return header + body + footer(result, n, cfg)
 
 
 def set_cell_html(cell, markup: str) -> None:
@@ -421,6 +474,7 @@ def run(cfg) -> int:
     space = page["space"]["key"]
     print("Consolidated page: %s (id=%s, space=%s, v%s)"
           % (page["title"], page["id"], space, page["version"]["number"]))
+    print("Counting as open: %s" % ", ".join(cfg.open_values))
 
     soup = BeautifulSoup(page["body"]["storage"]["value"], "html.parser")
     table = pick_consolidated_table(soup)
@@ -475,36 +529,40 @@ def run(cfg) -> int:
                     raise ConfluenceError("link points back at the consolidated page")
                 result.title = linked["title"]
                 result.url = cf.base + linked.get("_links", {}).get("webui", "")
-                result.pending, result.total = parse_requirements(
-                    linked["body"]["storage"]["value"], cfg.pending, cfg)
+                result.items, result.total = parse_requirements(linked, cfg.open_values, cfg)
             except ConfluenceError as exc:
                 result.error = str(exc)
             except Exception as exc:                       # never lose the whole run over one row
                 result.error = "%s: %s" % (type(exc).__name__, exc)
 
         results.append(result)
-        flag = ("ERROR: " + result.error) if result.error else \
-               ("%d pending / %d total" % (len(result.pending), result.total))
-        print("  row %3d  %-60s  %s" % (idx, result.title[:60], flag))
+        if result.error:
+            flag = "ERROR: " + result.error
+        elif result.items:
+            flag = "%d open / %d total  (%s)" % (len(result.items), result.total,
+                                                 breakdown(result.items))
+        else:
+            flag = "%d open / %d total" % (0, result.total)
+        print("  row %3d  %-50s  %s" % (idx, result.title[:50], flag))
 
         # Pad short rows, then write the result cell.
         while len(row_cells(row)) <= i_result:
             row.append(soup.new_tag("td"))
         set_cell_html(row_cells(row)[i_result], render_cell(result, cfg))
 
-    total_pending = sum(len(r.pending) for r in results)
+    total_open = sum(len(r.items) for r in results)
     errors = [r for r in results if r.error]
-    print("\n%d rows, %d pending requirements, %d errors" % (len(results), total_pending, len(errors)))
+    print("\n%d rows, %d open requirements, %d errors" % (len(results), total_open, len(errors)))
 
     if cfg.csv:
         with open(cfg.csv, "w", newline="", encoding="utf-8-sig") as fh:
             writer = csv.writer(fh)
-            writer.writerow(["Source page", "URL", "Requirement ID", "Requirement", "Status", "Comment"])
+            writer.writerow(["Source page", "URL", "Requirement", "Status"])
             for r in results:
                 if r.error:
-                    writer.writerow([r.title, r.url, "", "ERROR: " + r.error, "", ""])
-                for req in r.pending:
-                    writer.writerow([r.title, r.url, req.ident, req.text, req.status, req.comment])
+                    writer.writerow([r.title, r.url, "ERROR: " + r.error, ""])
+                for req in r.items:
+                    writer.writerow([r.title, r.url, req.text, req.status])
         print("CSV written: " + cfg.csv)
 
     if cfg.dry_run:
@@ -516,7 +574,7 @@ def run(cfg) -> int:
         return 1 if (errors and cfg.fail_on_error) else 0
 
     cf.update_page(page, str(soup),
-                   "Pending roll-up: %d pending across %d pages" % (total_pending, len(results)))
+                   "Roll-up: %d open across %d pages" % (total_open, len(results)))
     print("Updated -> version %d" % (page["version"]["number"] + 1))
     return 1 if (errors and cfg.fail_on_error) else 0
 
@@ -539,27 +597,32 @@ def parse_args(argv: list) -> argparse.Namespace:
 
     p.add_argument("--dry-run", action="store_true", help="Report only; do not write the page")
     p.add_argument("--save-html", metavar="FILE", help="With --dry-run, dump the proposed storage body")
-    p.add_argument("--csv", metavar="FILE", help="Also export every pending requirement to CSV")
+    p.add_argument("--csv", metavar="FILE", help="Also export every open requirement to CSV")
     p.add_argument("--fail-on-error", action="store_true", help="Exit 1 if any row failed")
 
-    p.add_argument("--pending", nargs="+", default=PENDING_VALUES,
-                   help="Statuses treated as open (default: " + " ".join(PENDING_VALUES) + ")")
+    p.add_argument("--open", dest="open_values", nargs="+", default=OPEN_VALUES,
+                   metavar="STATUS",
+                   help="Statuses treated as open (default: " + " ".join(OPEN_VALUES) + ")")
+    p.add_argument("--pending", dest="open_values", nargs="+", help=argparse.SUPPRESS)
     p.add_argument("--result-column", default=RESULT_COLUMN)
+    p.add_argument("--requirement-column", type=int, metavar="N",
+                   help="Force the requirement column by position (1 = first). "
+                        "Default: match the header wording, else the first column")
     p.add_argument("--requirement-headers", nargs="+", default=REQUIREMENT_HEADERS)
     p.add_argument("--status-headers", nargs="+", default=STATUS_HEADERS)
-    p.add_argument("--id-headers", nargs="+", default=ID_HEADERS)
-    p.add_argument("--comment-headers", nargs="+", default=COMMENT_HEADERS)
 
-    p.add_argument("--layout", choices=["list", "compact", "expand"], default="list",
-                   help="list: one block per requirement (default). "
-                        "compact: IDs on a single line. "
-                        "expand: collapsed behind a click, lozenge stays visible")
-    p.add_argument("--max-items", type=int, default=25, help="Max requirements listed per cell")
-    p.add_argument("--red-threshold", type=int, default=5, help="Pending count that turns the lozenge red")
-    p.add_argument("--no-comments", dest="include_comments", action="store_false",
-                   help="Omit the source comment under each requirement")
-    p.add_argument("--include-comments", dest="include_comments", action="store_true",
-                   help=argparse.SUPPRESS)          # kept for compatibility; comments are on by default
+    p.add_argument("--layout", choices=["list", "table", "compact"], default="list",
+                   help="list: status lozenge then the requirement, formatting preserved (default). "
+                        "table: nested requirement/status table. "
+                        "compact: one flattened line each")
+    p.add_argument("--collapse", action="store_true",
+                   help="Hide the detail behind an expand toggle; the count lozenge stays visible")
+    p.add_argument("--result-column-requirement", default="Requirement",
+                   help="Header of the requirement column in --layout table")
+    p.add_argument("--result-column-status", default="Status",
+                   help="Header of the status column in --layout table")
+    p.add_argument("--max-items", type=int, default=25, help="Max requirements copied per cell")
+    p.add_argument("--red-threshold", type=int, default=5, help="Open count that turns the lozenge red")
     p.add_argument("--no-timestamp", dest="show_timestamp", action="store_false")
 
     p.add_argument("--insecure", action="store_true", help="Skip TLS verification (internal CA)")
@@ -573,6 +636,8 @@ def parse_args(argv: list) -> argparse.Namespace:
         p.error("--base-url (or CONFLUENCE_BASE_URL) is required")
     if not cfg.token and not cfg.user:
         p.error("Provide --token (PAT) or --user/--password")
+    if cfg.requirement_column is not None and cfg.requirement_column < 1:
+        p.error("--requirement-column is 1-based")
     return cfg
 
 
