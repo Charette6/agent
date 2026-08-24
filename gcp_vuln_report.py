@@ -1,3 +1,14 @@
+TOKEN="$(gcloud auth print-access-token)"
+PROJECT="your-project"; LOCATION="europe-west1"; REPO="apps"
+IMAGE="payments-api"; DIGEST="sha256:REPLACE_ME"; CVE="CVE-2024-XXXXX"
+IMG="${LOCATION}-docker.pkg.dev/${PROJECT}/${REPO}/${IMAGE}@${DIGEST}"
+
+curl -s -G -H "Authorization: Bearer $TOKEN" "https://containeranalysis.googleapis.com/v1/projects/${PROJECT}/occurrences" --data-urlencode "filter=kind=\"VULNERABILITY\" AND resourceUrl=\"https://${IMG}\"" --data-urlencode "pageSize=1000" -o occurrences.json; echo "saved occurrences.json"
+
+
+gcloud artifacts docker images list-vulnerabilities "${IMG}" --project "${PROJECT}" --format=json > console-view.json; echo "saved console-view.json"
+
+
 #!/usr/bin/env python3
 """
 gcp_vuln_report.py
