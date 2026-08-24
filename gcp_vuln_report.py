@@ -39,6 +39,53 @@ SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "MINIMAL"]
 SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 UNKNOWN_SEV = "UNSPECIFIED"
 
+# Debug tracing (set from --trace* flags in main). When on, the tool prints the
+# HTTP calls it makes and, per package, whether the fixAvailable key is literally
+# present in the JSON the API returned.
+TRACE = {"on": False, "cve": None, "raw": False, "http": False}
+
+
+def _tr(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def trace_occurrence(occ: dict):
+    """Print exactly what the vulnerabilities call returned for one occurrence,
+    focused on the fixAvailable question."""
+    note = occ.get("noteName", "")
+    cve = note.split("/")[-1] if note else "(no noteName)"
+    if TRACE["cve"] and TRACE["cve"].upper() not in cve.upper():
+        return
+    vuln = occ.get("vulnerability") or {}
+    issues = vuln.get("packageIssue") or []
+    _tr("")
+    _tr(f"[TRACE] ===== occurrence {occ.get('name','').split('/')[-1]}  ({cve}) =====")
+    _tr(f"[TRACE]   updateTime={occ.get('updateTime','')}  resourceUrl={occ.get('resourceUri') or (occ.get('resource') or {}).get('uri','')}")
+    _tr(f"[TRACE]   vulnerability keys present: {sorted(vuln.keys())}")
+    _tr(f"[TRACE]   'fixAvailable' in vulnerability (occurrence-level)? "
+        f"{'fixAvailable' in vuln}"
+        + (f"  value={vuln['fixAvailable']!r}" if 'fixAvailable' in vuln else ""))
+    _tr(f"[TRACE]   packageIssue count: {len(issues)}")
+    for i, pi in enumerate(issues):
+        present = "fixAvailable" in pi
+        fixed = pi.get("fixedVersion") or {}
+        affected = pi.get("affectedVersion") or {}
+        _tr(f"[TRACE]   --- packageIssue[{i}] package={pi.get('affectedPackage','')!r}")
+        _tr(f"[TRACE]       keys present in this packageIssue: {sorted(pi.keys())}")
+        _tr(f"[TRACE]       'fixAvailable' present? {present}"
+            + (f"   value={pi['fixAvailable']!r}   type={type(pi['fixAvailable']).__name__}"
+               if present else "   <-- KEY ABSENT (proto3 omits false), so treated as NOT fixable"))
+        _tr(f"[TRACE]       installed (affectedVersion): kind={affected.get('kind')!r} "
+            f"fullName={affected.get('fullName')!r}  affectedCpeUri={pi.get('affectedCpeUri','')!r}")
+        _tr(f"[TRACE]       fixedVersion: kind={fixed.get('kind')!r} fullName={fixed.get('fullName')!r}  "
+            f"fixedCpeUri={pi.get('fixedCpeUri','')!r}")
+        fix, fixed_ver, basis = issue_fix_state(pi, vuln)
+        _tr(f"[TRACE]       => tool classifies fix_available={fix}  basis={basis}")
+    if TRACE["raw"]:
+        _tr("[TRACE]   raw JSON of this occurrence:")
+        for line in json.dumps(occ, indent=2).splitlines():
+            _tr("[TRACE]     " + line)
+
 
 # --------------------------------------------------------------------------- #
 # HTTP
@@ -58,12 +105,19 @@ def http_get_json(url: str, token: str, timeout: int = 60, retries: int = 4) -> 
         },
         method="GET",
     )
+    if TRACE["http"]:
+        _tr(f"[TRACE][HTTP] GET {url}")
     delay = 1.5
     last_err = None
     for attempt in range(retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8") or "{}")
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+                if TRACE["http"]:
+                    n = len(data.get("occurrences", []) or [])
+                    _tr(f"[TRACE][HTTP]   -> {len(json.dumps(data))} bytes"
+                        + (f", {n} occurrence(s)" if "occurrences" in data else ""))
+                return data
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")[:600]
             if exc.code in (401, 403):
@@ -407,10 +461,18 @@ def fetch_vulns_for_image(scan_project: str, image_uri: str, token: str,
     resource_url = image_uri if image_uri.startswith("https://") else "https://" + image_uri
     flt = 'kind="VULNERABILITY" AND resourceUrl="' + resource_url + '"'
     url = f"{CA_HOST}/projects/{scan_project}/occurrences"
+    if TRACE["on"]:
+        _tr(f"\n[TRACE] fetch_vulns_for_image: project={scan_project}")
+        _tr(f"[TRACE]   endpoint: GET {url}")
+        _tr(f"[TRACE]   filter:   {flt}")
     seen = {}
+    n_occ = 0
     for occ in paged(url, token, {"filter": flt}, "occurrences", page_size=1000):
+        n_occ += 1
         if raw_sink is not None:
             raw_sink.append({"image": image_uri, "occurrence": occ})
+        if TRACE["on"]:
+            trace_occurrence(occ)
         for rec in parse_occurrence(occ):
             key = rec["cve"] + "|" + rec["package"] + "|" + rec["installed_version"]
             prev = seen.get(key)
@@ -422,6 +484,10 @@ def fetch_vulns_for_image(scan_project: str, image_uri: str, token: str,
                     or (rec["update_time"] == prev["update_time"]
                         and prev["fix_available"] and not rec["fix_available"])):
                 seen[key] = rec
+    if TRACE["on"]:
+        fx = sum(1 for r in seen.values() if r["fix_available"])
+        _tr(f"\n[TRACE] image summary: {n_occ} occurrence(s) -> {len(seen)} unique package finding(s); "
+            f"{fx} fixable, {len(seen) - fx} unfixable")
     return sorted(
         seen.values(),
         key=lambda r: (SEV_RANK.get(r["severity"], 99), -(r["cvss"] or 0),
@@ -800,6 +866,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Print the untouched occurrence JSON for this CVE (repeat the run with "
                         "--image to narrow it down) so it can be compared against the console")
     p.add_argument("--raw-out", help="Dump every raw occurrence exactly as the API returned it")
+    p.add_argument("--trace", action="store_true",
+                   help="Print, per package, whether the fixAvailable key is present in the API "
+                        "response and how the tool classifies it (to stderr)")
+    p.add_argument("--trace-cve", metavar="CVE",
+                   help="With --trace, limit the per-package trace to occurrences matching this CVE")
+    p.add_argument("--trace-raw", action="store_true",
+                   help="With --trace, also print the full raw JSON of each traced occurrence")
+    p.add_argument("--trace-http", action="store_true",
+                   help="Print every HTTP GET the tool makes and the response size")
     p.add_argument("--no-scan-status", action="store_true",
                    help="Skip the DISCOVERY lookup that reports scan freshness")
     p.add_argument("--stale-days", type=int, default=30,
@@ -815,6 +890,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    TRACE["on"] = bool(args.trace or args.trace_raw or args.trace_cve)
+    TRACE["cve"] = args.trace_cve
+    TRACE["raw"] = bool(args.trace_raw)
+    TRACE["http"] = bool(args.trace_http)
+    if TRACE["on"] or TRACE["http"]:
+        args.workers = 1  # serialise so the trace for each image stays together
 
     if args.from_json:
         with open(args.from_json, "r", encoding="utf-8") as fh:
