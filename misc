@@ -135,3 +135,6 @@ Licensing intent. This is HashiCorp's documented pattern for the same workload s
 One alternative worth evaluating
 
 If you ever want to skip the alias plumbing entirely: a single JWT auth mount validating all three clusters (Vault 1.16+ supports multiple JWKS URL/CA pairs on one JWT mount) with user_claim=sub gives you one accessor and one alias name (system:serviceaccount:payments:vso-payments), so dedup is automatic with zero per-workload identity objects. The cost: you lose Kubernetes TokenReview, so deleting a SA no longer invalidates tokens, and issuer binding gets fiddly across three issuers. I'd stay on Kubernetes auth + explicit entities unless the identity-object count becomes the operational bottleneck — but it's worth confirming the JWT multi-JWKS support against your exact Vault version before ruling it in or out.
+
+
+curl -sH "X-Vault-Token: $VAULT_TOKEN" "$VAULT_ADDR/v1/sys/internal/counters/activity/export?start_time=2026-08-01T00:00:00Z&format=json" | jq -s 'group_by(.client_id) | map({client_id: .[0].client_id, mounts: ([.[].mount_accessor] | unique)}) | map(select(.mounts | length > 1))'
