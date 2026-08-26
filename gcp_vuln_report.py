@@ -1,5 +1,3 @@
-python gcp_vuln_report.py --project my-proj --location europe-west1 --repository apps --image my-app --token "$(gcloud auth print-access-token)" --trace --trace-cve CVE-2024-XXXX --trace-raw -o report.html
-
 #!/usr/bin/env python3
 """
 gcp_vuln_report.py
@@ -524,7 +522,7 @@ def collect(images: list, scan_project: str, token: str, workers: int, quiet: bo
         for rec in pool.map(work, images):
             done += 1
             if not quiet:
-                unfix = sum(1 for v in rec["vulns"] if not v["fix_available"])
+                fixable = sum(1 for v in rec["vulns"] if v["fix_available"])
                 scan = rec.get("scan") or {}
                 mark = ""
                 if scan.get("stale"):
@@ -532,7 +530,8 @@ def collect(images: list, scan_project: str, token: str, workers: int, quiet: bo
                             f"continuous analysis {scan.get('continuous_analysis') or 'unknown'})")
                 flag = ("  ERROR: " + rec["error"]) if rec["error"] else ""
                 print(f"[{done}/{total}] {rec['uri'][:90]}  "
-                      f"vulns={len(rec['vulns'])} unfixable={unfix}{mark}{flag}", file=sys.stderr)
+                      f"vulns={len(rec['vulns'])} fixable={fixable} "
+                      f"unfixable={len(rec['vulns']) - fixable}{mark}{flag}", file=sys.stderr)
             results.append(rec)
     results.sort(key=lambda r: (r["name"], r["uri"]))
     return results
@@ -627,14 +626,24 @@ def pill(sev: str, n: int) -> str:
     return f'<span class="pill {cls}">{n}</span>'
 
 
-def render_html(meta: dict, images: list, include_fixable: bool) -> str:
+def in_scope(vuln: dict, scope: str) -> bool:
+    """Does this finding belong in a report of the given scope?"""
+    if scope == "all":
+        return True
+    if scope == "unfixable":
+        return not vuln["fix_available"]
+    return vuln["fix_available"]          # "fixable" (default)
+
+
+def render_html(meta: dict, images: list, scope: str = "fixable") -> str:
     e = html.escape
+    show_fix_col = scope != "unfixable"   # a "Fixed in" column only helps when fixes are shown
     rows, blocks = [], []
     totals = {s: 0 for s in SEVERITIES + [UNKNOWN_SEV]}
     grand = 0
 
     for img in images:
-        vulns = [v for v in img["vulns"] if include_fixable or not v["fix_available"]]
+        vulns = [v for v in img["vulns"] if in_scope(v, scope)]
         counts = sev_counts(vulns)
         for s, n in counts.items():
             totals[s] = totals.get(s, 0) + n
@@ -685,18 +694,17 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
         if vulns:
             detail = ['<table><tr><th>Severity</th><th>CVE</th><th class="num">CVSS</th>'
                       '<th>Package</th><th>Installed version</th><th>Type</th>'
-                      + ('<th>Fix</th>' if include_fixable else '')
+                      + ('<th>Fixed in</th>' if show_fix_col else '')
                       + '<th>Summary</th></tr>']
             for v in vulns:
                 link = (f'<a href="{e(v["urls"][0])}" target="_blank" '
                         f'rel="noopener">{e(v["cve"])}</a>') if v["urls"] else e(v["cve"])
                 fixcell = ""
-                if include_fixable:
+                if show_fix_col:
                     if not v["fix_available"]:
                         fixcell = f'<td>no fix<div class="tags">{e(v.get("fix_basis", ""))}</div></td>'
                     else:
-                        fixcell = (f'<td>{e(v["fixed_version"]) or "yes"}'
-                                   f'<div class="tags">{e(v.get("fix_basis", ""))}</div></td>')
+                        fixcell = (f'<td><b>{e(v["fixed_version"]) or "yes"}</b></td>')
                 detail.append(
                     f'<tr><td><span class="pill {v["severity"]}">{v["severity"]}</span></td>'
                     f'<td>{link}</td>'
@@ -711,7 +719,8 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
         elif img.get("error"):
             body = f'<p class="err">{e(img["error"])}</p>'
         else:
-            body = '<p class="clean">No unfixable vulnerabilities.</p>'
+            label = {"fixable": "fixable", "unfixable": "unfixable", "all": ""}[scope]
+            body = f'<p class="clean">No {label} vulnerabilities.</p>'.replace("  ", " ")
 
         badge = " ".join(f'<span class="pill {s}">{s[0]}:{counts.get(s, 0)}</span>'
                          for s in SEVERITIES if counts.get(s, 0))
@@ -742,7 +751,11 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
         f'style="font-size:20px;padding:2px 12px">{totals.get(s, 0)}</b></div>'
         for s in SEVERITIES
     )
-    scope = "all vulnerabilities" if include_fixable else "unfixable vulnerabilities only"
+    scope_label = {
+        "fixable": "FIXABLE vulnerabilities only (a fixed version is available)",
+        "unfixable": "unfixable vulnerabilities only (no fix available)",
+        "all": "all vulnerabilities, fixable and unfixable",
+    }[scope]
     repo_line = (f"{meta['location']}-docker.pkg.dev/{meta['project']}/{meta['repository']}"
                  if meta.get("location") not in (None, "", "-") else meta.get("repository", ""))
     if meta.get("latest_only", True):
@@ -773,7 +786,7 @@ def render_html(meta: dict, images: list, include_fixable: bool) -> str:
 <h1>Container vulnerability report</h1>
 <div class="sub">
   Repository <code>{e(repo_line)}</code>
-  &nbsp;&middot;&nbsp; scope: <b>{scope}</b>
+  &nbsp;&middot;&nbsp; scope: <b>{scope_label}</b>
   &nbsp;&middot;&nbsp; versions: <b>{versions}</b>
   &nbsp;&middot;&nbsp; images: <b>{len(images)}</b>
   &nbsp;&middot;&nbsp; findings: <b>{grand}</b>
@@ -816,11 +829,10 @@ they are ignored for classification.</div>
 {basis_rows}</table></div>
 
 <footer>Source: GCP Artifact Analysis (Container Analysis API) occurrences of kind
-VULNERABILITY. A finding counts as <b>unfixable</b> when no affected package has a
-fixed version available (<code>fixAvailable=false</code> /
-<code>fixedVersion.kind=MAXIMUM</code>). Severity shown is the effective severity
-reported by GCP. Each image URL links to that exact digest in the Google Cloud
-console.</footer>
+VULNERABILITY. A finding counts as <b>fixable</b> when
+<code>packageIssue.fixAvailable == true</code> - the same rule the Cloud Console
+uses. Severity shown is the effective severity reported by GCP. Each image URL
+links to that exact digest in the Google Cloud console.</footer>
 <script>{JS}</script>
 </body></html>"""
 
@@ -845,7 +857,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Fall back to `gcloud auth print-access-token`")
 
     p.add_argument("--image", action="append", default=[],
-                   help="Only these image names (repeatable). Default: the whole repo")
+                   help="Only these EXACT image names (repeatable). Default: the whole repo")
+    p.add_argument("--name-contains", action="append", default=[], metavar="TEXT",
+                   help="Only images whose name contains TEXT anywhere (start, middle or end), "
+                        "case-insensitive. Repeatable - an image matches if it contains ANY of "
+                        "them. e.g. --name-contains vision")
     p.add_argument("--image-uri", action="append", default=[],
                    help="Skip discovery and scan these exact digest URIs (repeatable)")
     p.add_argument("--tagged-only", action="store_true", help="Skip untagged digests")
@@ -858,8 +874,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help=argparse.SUPPRESS)  # now the default; kept so old commands still run
     p.add_argument("--max-images", type=int, default=0, help="Cap image count (0 = no cap)")
 
+    p.add_argument("--scope", choices=["fixable", "unfixable", "all"], default="fixable",
+                   help="Which findings to report: only those WITH a fix available "
+                        "(default), only those without, or everything")
     p.add_argument("--include-fixable", action="store_true",
-                   help="Report every vulnerability, not just the unfixable ones")
+                   help=argparse.SUPPRESS)  # legacy alias for --scope all
     p.add_argument("--min-severity", choices=SEVERITIES, help="Drop findings below this severity")
 
     p.add_argument("-o", "--output", default="vulnerability-report.html", help="HTML output path")
@@ -925,6 +944,16 @@ def main(argv=None) -> int:
             wanted = set(args.image)
             images = [i for i in images
                       if i["name"] in wanted or i["name"].split("/")[-1] in wanted]
+        if args.name_contains:
+            # substring match anywhere in the image name, case-insensitive;
+            # several needles are OR'd together
+            needles = [n.lower() for n in args.name_contains]
+            before = len(images)
+            images = [i for i in images
+                      if any(n in i["name"].lower() for n in needles)]
+            if not args.quiet:
+                print(f"Name filter {needles}: {before} -> {len(images)} image(s).",
+                      file=sys.stderr)
         if args.tagged_only:
             images = [i for i in images if i["tags"]]
 
@@ -993,6 +1022,7 @@ def main(argv=None) -> int:
             "repository": args.repository or "(explicit URIs)",
             "scan_project": scan_project,
             "latest_only": latest_only,
+            "scope": "all" if args.include_fixable else args.scope,
             "stale_days": args.stale_days,
             "prefer_tag": args.prefer_tag,
             "generated_at": _dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -1009,10 +1039,11 @@ def main(argv=None) -> int:
             img["vulns"] = [v for v in img["vulns"]
                             if SEV_RANK.get(v["severity"], 99) <= limit]
 
+    scope = "all" if args.include_fixable else args.scope
     with open(args.output, "w", encoding="utf-8") as fh:
-        fh.write(render_html(meta, images, args.include_fixable))
+        fh.write(render_html(meta, images, scope))
 
-    unfix = sum(1 for i in images for v in i["vulns"] if not v["fix_available"])
+    reported = sum(1 for i in images for v in i["vulns"] if in_scope(v, scope))
     errs = sum(1 for i in images if i.get("error"))
     basis = {}
     for i in images:
@@ -1029,7 +1060,7 @@ def main(argv=None) -> int:
 
     stale = [i for i in images if (i.get("scan") or {}).get("stale")]
     print(f"Report written to {os.path.abspath(args.output)} "
-          f"({len(images)} images, {unfix} unfixable findings"
+          f"({len(images)} images, {reported} {scope} findings reported"
           + (f", {errs} image(s) failed" if errs else "") + ")", file=sys.stderr)
     if stale:
         print(f"WARNING: {len(stale)} of {len(images)} image(s) have STALE scan results - "
