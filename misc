@@ -1,0 +1,137 @@
+Why you're paying 3× today
+
+Vault Enterprise counts entities, not logins. Your alias identity is keyed on (alias_name, mount_accessor):
+
+Each Anthos cluster needs its own Kubernetes auth mount (different kubernetes_host, CA, and token-review target) → 3 distinct mount accessors.
+The default alias_name_source on a Kubernetes auth role is serviceaccount_uid, and a ServiceAccount's UID is generated independently on every cluster → 3 distinct alias names too.
+
+So one workload logging in from 3 clusters produces 3 aliases → 3 auto-created entities → 3 clients. Fixing it means making the alias name deterministic and pre-binding all three aliases to one entity you create yourself.
+
+Preconditions — check these before anything else
+All 3 Kubernetes auth mounts must live in the same Vault namespace. Entities are namespace-scoped; you cannot share an entity across Vault namespaces. If you split clusters into admin/cluster-a, admin/cluster-b, etc., this whole approach is a non-starter until you consolidate.
+The mounts must not be -local. Local mounts produce local aliases that don't participate in shared identity.
+The Kubernetes namespace name and ServiceAccount name must be identical on all 3 clusters. You said the same namespaces/pods are deployed everywhere, so this should hold — verify it, because the alias name will literally be <k8s-namespace>/<sa-name>.
+Step 1 — Inventory the mount accessors
+vault auth list -format=json | jq -r 'to_entries[] | select(.value.type=="kubernetes") | "\(.key)\t\(.value.accessor)"'
+
+Keep these accessors; every alias you create references one.
+
+Step 2 — Create the shared entity (one per workload, not per cluster)
+
+Do this before flipping the role config, so the first login after the change binds to your entity instead of auto-creating a new one.
+
+vault write -field=id identity/entity name="k8s-payments-vso" metadata=workload="payments" metadata=multi_cluster="true"
+
+Capture the returned entity ID as $ENTITY_ID.
+
+Step 3 — Attach one alias per cluster to that entity
+
+The alias name must match exactly what Vault will derive: <k8s-namespace>/<serviceaccount-name>.
+
+for m in cluster-a cluster-b cluster-c; do ACC=$(vault auth list -format=json | jq -r ".[\"kubernetes/$m/\"].accessor"); vault write identity/entity-alias name="payments/vso-payments" canonical_id="$ENTITY_ID" mount_accessor="$ACC"; done
+
+Three aliases, same name, three different accessors, one canonical_id. That is the whole trick.
+
+Step 4 — Switch the roles to serviceaccount_name
+
+Repeat on each cluster's mount (role name can be identical across mounts):
+
+vault write auth/kubernetes/cluster-a/role/payments bound_service_account_names=vso-payments bound_service_account_namespaces=payments alias_name_source=serviceaccount_name token_policies=payments-read token_ttl=1h token_max_ttl=24h
+
+Note: bound_service_account_names must be an explicit list — Vault rejects * in combination with alias_name_source=serviceaccount_name, and for good reason (see caveats).
+
+Step 5 — Force VSO to re-authenticate
+
+VSO caches its Vault client and token, so nothing changes until it re-logs in:
+
+kubectl -n vault-secrets-operator-system rollout restart deployment vault-secrets-operator-controller-manager
+Step 6 — Verify
+
+Grab a projected SA token in each cluster and log in manually, then compare entity_id:
+
+vault write -field=entity_id -format=json auth/kubernetes/cluster-a/login role=payments jwt="$SA_JWT"
+
+All three clusters must return the same entity_id. Cross-check from the identity side:
+
+vault read -format=json identity/entity/name/k8s-payments-vso | jq '.data.aliases[] | {name, mount_accessor, mount_path}'
+
+You should see exactly three aliases.
+
+Step 7 — Merge the duplicates you already created
+
+Any workload that logged in before the change left orphaned entities behind. Aliases on different accessors merge cleanly:
+
+vault write identity/entity/merge to_entity_id="$KEEP_ID" from_entity_ids="$DUP1_ID,$DUP2_ID"
+
+Then watch the counters:
+
+vault operator usage -start-time=2026-08-01T00:00:00Z
+
+Expect the savings next billing period, not today. The activity log records the entity ID that was active at login time; entries already written for the current month aren't rewritten by a merge.
+
+Doing this at scale — Terraform
+
+Hand-running this per namespace won't survive. The shape you want:
+
+locals {
+  mounts = { a = "kubernetes/cluster-a", b = "kubernetes/cluster-b", c = "kubernetes/cluster-c" }
+  workloads = { payments = { ns = "payments", sa = "vso-payments", policies = ["payments-read"] } }
+  pairs = { for p in setproduct(keys(local.mounts), keys(local.workloads)) : "${p[0]}-${p[1]}" => { mount = p[0], wl = p[1] } }
+}
+
+data "vault_auth_backend" "k8s" { for_each = local.mounts, path = each.value }
+
+resource "vault_identity_entity" "wl" {
+  for_each = local.workloads
+  name     = "k8s-${each.value.ns}-${each.value.sa}"
+  policies = each.value.policies
+}
+
+resource "vault_identity_entity_alias" "wl" {
+  for_each       = local.pairs
+  name           = "${local.workloads[each.value.wl].ns}/${local.workloads[each.value.wl].sa}"
+  mount_accessor = data.vault_auth_backend.k8s[each.value.mount].accessor
+  canonical_id   = vault_identity_entity.wl[each.value.wl].id
+}
+
+resource "vault_kubernetes_auth_backend_role" "wl" {
+  for_each                         = local.pairs
+  backend                          = local.mounts[each.value.mount]
+  role_name                        = each.value.wl
+  bound_service_account_names      = [local.workloads[each.value.wl].sa]
+  bound_service_account_namespaces = [local.workloads[each.value.wl].ns]
+  alias_name_source                = "serviceaccount_name"
+  token_policies                   = local.workloads[each.value.wl].policies
+}
+
+One entity + N aliases + N roles falls out of a single map entry per workload.
+
+VSO manifest
+
+The only per-cluster difference is spec.mount — the roles and SA names stay identical, so a small kustomize overlay (or an Argo CD cluster-scoped parameter) covers it:
+
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultAuth
+metadata:
+  name: payments
+  namespace: payments
+spec:
+  vaultConnectionRef: default
+  method: kubernetes
+  mount: kubernetes/cluster-a      # <-- per-cluster overlay
+  kubernetes:
+    role: payments
+    serviceAccount: vso-payments
+    audiences: ["vault"]
+
+If you're on VSO 0.8+, VaultAuthGlobal lets you keep the shared fields in one place and override only mount per cluster. Also don't forget the VSO operator's own ServiceAccount if it authenticates to Vault — that's another 3 clients to collapse into 1 the same way.
+
+Caveats worth knowing before you commit
+serviceaccount_name is a real security trade-off. HashiCorp recommends serviceaccount_uid precisely because a name is predictable: anyone who can create a ServiceAccount named vso-payments in namespace payments on any of the three clusters can assume that Vault identity. Since your clusters are mutual HA replicas with the same workloads, that's already your trust boundary — but it does mean cluster-admin on the weakest cluster equals cluster-admin on all three, from Vault's perspective. Lock down SA creation via RBAC/OPA-Gatekeeper accordingly.
+SA recreation is now safe, which cuts both ways. With UIDs, deleting and recreating a SA orphaned the old entity; with names, the identity persists across recreation. Good for you, but it means SA deletion no longer implicitly cuts off access.
+Policy placement. Keep authorization on token_policies at the role level and use the entity purely for dedup + identity-group membership. Policies attached to the shared entity apply to tokens from all three clusters simultaneously — fine when the clusters are equivalent, surprising if one is ever treated as lower-trust.
+Don't create aliases before checking for existing ones. If a login already happened on a mount with the target alias name, identity/entity-alias write will fail on the duplicate — merge (Step 7) instead.
+Licensing intent. This is HashiCorp's documented pattern for the same workload spanning clusters, not a loophole, but it's worth a note to your account team so the client-count drop isn't a surprise at true-up.
+One alternative worth evaluating
+
+If you ever want to skip the alias plumbing entirely: a single JWT auth mount validating all three clusters (Vault 1.16+ supports multiple JWKS URL/CA pairs on one JWT mount) with user_claim=sub gives you one accessor and one alias name (system:serviceaccount:payments:vso-payments), so dedup is automatic with zero per-workload identity objects. The cost: you lose Kubernetes TokenReview, so deleting a SA no longer invalidates tokens, and issuer binding gets fiddly across three issuers. I'd stay on Kubernetes auth + explicit entities unless the identity-object count becomes the operational bottleneck — but it's worth confirming the JWT multi-JWKS support against your exact Vault version before ruling it in or out.
