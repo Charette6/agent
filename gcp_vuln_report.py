@@ -1,3 +1,5 @@
+python gcp_vuln_report.py --project my-proj --location europe-west1 --repository apps --name-contains vision --use-gcloud -o vision-report.html
+
 #!/usr/bin/env python3
 """
 gcp_vuln_report.py
