@@ -1,3 +1,5 @@
+python gcp_vuln_report.py --project my-proj --location europe-west1 --repository apps --image my-app --token "$(gcloud auth print-access-token)" --trace --trace-cve CVE-2024-XXXX --trace-raw -o report.html
+
 #!/usr/bin/env python3
 """
 gcp_vuln_report.py
