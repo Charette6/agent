@@ -11,3 +11,7 @@ gpresult /r /scope computer
 certutil -pulse
 
 certutil -user -pulse
+
+
+$svc = gcloud run services describe <name_prefix>-gateway --region <region> --project <project> --format=json | ConvertFrom-Json
+($svc.spec.template.spec.containers[0].env | Where-Object name -eq FLEET_DEVICES).value | ConvertFrom-Json
