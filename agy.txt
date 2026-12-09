@@ -15,3 +15,9 @@ certutil -user -pulse
 
 $svc = gcloud run services describe <name_prefix>-gateway --region <region> --project <project> --format=json | ConvertFrom-Json
 ($svc.spec.template.spec.containers[0].env | Where-Object name -eq FLEET_DEVICES).value | ConvertFrom-Json
+
+([adsisearcher]"(&(objectCategory=group)(cn=GG-AGY-Laptops))").FindOne().Properties.member
+
+$dn = ([adsisearcher]"(&(objectCategory=group)(cn=GG-AGY-Laptops))").FindOne().Properties.distinguishedname[0]; ([adsisearcher]"(memberOf:1.2.840.113556.1.4.1941:=$dn)").FindAll() | ForEach-Object { "$($_.Properties.name)  $($_.Properties.dnshostname)$($_.Properties.userprincipalname)" }
+
+net group "GG-AGY-Laptops" /domain
