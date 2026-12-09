@@ -21,3 +21,11 @@ $svc = gcloud run services describe <name_prefix>-gateway --region <region> --pr
 $dn = ([adsisearcher]"(&(objectCategory=group)(cn=GG-AGY-Laptops))").FindOne().Properties.distinguishedname[0]; ([adsisearcher]"(memberOf:1.2.840.113556.1.4.1941:=$dn)").FindAll() | ForEach-Object { "$($_.Properties.name)  $($_.Properties.dnshostname)$($_.Properties.userprincipalname)" }
 
 net group "GG-AGY-Laptops" /domain
+
+runas /netonly /user:CORP\your.name powershell
+
+$s = New-Object DirectoryServices.DirectorySearcher([adsi]"LDAP://corp.example.com", "(&(objectCategory=group)(cn=*AGY*))"); $s.FindAll() | ForEach-Object { $_.Properties.name }
+
+
+
+$s = New-Object DirectoryServices.DirectorySearcher([adsi]"LDAP://corp.example.com", "(&(objectCategory=group)(cn=GG-AGY-Laptops))"); $s.FindOne().Properties.member
