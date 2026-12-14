@@ -1,3 +1,9 @@
+curl.exe -s -i --noproxy "*" -X POST "http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent" -H "content-type: application/json" -H "authorization: Bearer placeholder" --data "@control.json"
+
+curl.exe -s -i --noproxy "*" -X POST "http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent" -H "content-type: application/json" -H "authorization: Bearer placeholder" --data "@boundary.json"
+
+
+
 #!/usr/bin/env python3
 """Standalone live check for review finding 1 (prompt inspection reads only <USER_REQUEST> text).
 
