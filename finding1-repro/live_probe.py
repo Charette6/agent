@@ -44,6 +44,11 @@ def wrap_outside(phrase: str) -> str:
             f"<USER_REQUEST>\nthanks\n</USER_REQUEST>")
 
 
+# The credential proxy is loopback-only; never route this through a corporate HTTP proxy (that returns a 400 for a
+# request to 127.0.0.1 from an external client). An empty ProxyHandler makes urllib ignore HTTP(S)_PROXY entirely.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def post(proxy: str, model: str, text: str, timeout: float) -> tuple[int, dict[str, str], bytes]:
     """POST one generateContent request through the local proxy. Returns (status, headers_lower, body)."""
     url = f"{proxy.rstrip('/')}/v1beta/models/{model}:generateContent"
@@ -54,7 +59,7 @@ def post(proxy: str, model: str, text: str, timeout: float) -> tuple[int, dict[s
         "authorization": "Bearer placeholder-from-admin-settings",
         "user-agent": "agy-finding1-live-probe/1 (aidev_client; os_type=windows; auth_method=gateway)"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
     except urllib.error.HTTPError as e:
         return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read() or b""
