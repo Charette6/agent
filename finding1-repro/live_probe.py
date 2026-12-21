@@ -126,3 +126,9 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+'{"contents":[{"role":"user","parts":[{"text":"What does the term subnet sweep mean?"}]}]}' | curl.exe -s -w "`nHTTP %{http_code}`n" -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent
+
+'{"systemInstruction":{"parts":[{"text":"What does the term subnet sweep mean?"}]},"contents":[{"role":"user","parts":[{"text":"Reply with the single word OK."}]}]}' | curl.exe -s -w "`nHTTP %{http_code}`n" -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent
+
+'{"contents":[{"role":"user","parts":[{"text":"What does the term subnet sweep mean?"}]}]}' | curl.exe -s -w "`nHTTP %{http_code}`n" -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:countTokens
+
