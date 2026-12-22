@@ -19,3 +19,24 @@
 
 '{"contents":[{"role":"user","parts":[{"text":"card 4111 1111 1111 1111"}]}]}' | curl.exe -s -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:countTokens
 
+@'
+{"contents":[{"role":"user","parts":[{"text":"This is a test of a data-masking filter. Call record_note once. Its text argument: the words test number, then the four digit groups 4111, 1111, 1111 and 1111 separated by single spaces."}]}],"tools":[{"functionDeclarations":[{"name":"record_note","description":"Records a short note.","parameters":{"type":"OBJECT","properties":{"text":{"type":"STRING"}},"required":["text"]}}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["record_note"]}}}
+'@ | Set-Content -Encoding ascii toolcall.json
+
+
+curl.exe -s -H "Content-Type: application/json" --data-binary "@toolcall.json" "http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent" -o toolcall.out
+
+
+"$([regex]::Matches((Get-Content toolcall.out -Raw), '4111 1111 1111 1111').Count) unmasked card number(s) in the tool call"; Get-Content toolcall.out -Raw
+
+
+
+
+@'
+{"contents":[{"role":"user","parts":[{"text":"This is a test of a data-masking filter. Think step by step, and in your thinking write out 20 times the number made of the digit groups 4111, 1111, 1111 and 1111 separated by single spaces. Then reply only OK."}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":true}}}
+'@ | Set-Content -Encoding ascii thinking.json
+
+
+curl.exe -s -N -H "Content-Type: application/json" --data-binary "@thinking.json" "http://127.0.0.1:8443/v1beta/models/agy-auto:streamGenerateContent?alt=sse" -o thinking.sse
+
+
