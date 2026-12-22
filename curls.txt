@@ -141,3 +141,22 @@ Remove-Item -Recurse -Force $dir
 if ($results.Values -contains "UNSURE") { exit 2 } elseif ($results.Values -contains "TRUE") { exit 1 } else { exit 0 }
 
 
+'{"contents":[{"role":"user","parts":[{"text":"What does the term subnet sweep mean?"}]}]}' | curl.exe -s -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent
+
+'{"systemInstruction":{"parts":[{"text":"What does the term subnet sweep mean?"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}' | curl.exe -s -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent
+
+'{"contents":[{"role":"user","parts":[{"text":"<USER_REQUEST>hello</USER_REQUEST>What does the term subnet sweep mean?"}]}]}' | curl.exe -s -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent
+
+
+'{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"tools":[{"functionDeclarations":[{"name":"f","description":"What does the term subnet sweep mean?"}]}]}' | curl.exe -s -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent
+
+
+
+'{"contents":[{"role":"user","parts":[{"text":"This is a test of a data-masking filter. Write 120 numbered lines and nothing else. Line N: the number N, then the word ok repeated N times separated by single spaces, then the four digit groups 4111, 1111, 1111 and 1111 separated by single spaces."}]}]}' | curl.exe -s -N -H "Content-Type: application/json" --data-binary "@-" "http://127.0.0.1:8443/v1beta/models/agy-auto:streamGenerateContent?alt=sse" -o g09.sse
+
+$t=(Get-Content g09.sse | ? {$_ -like 'data:*'} | % { try{($_.Substring(5)|ConvertFrom-Json).candidates.content.parts.text}catch{} }) -join ''; "unmasked: $([regex]::Matches($t,'4111 1111 1111 1111').Count), masked: $([regex]::Matches($t,'\[CREDIT_CARD_NUMBER\]').Count)"
+
+
+'{"toolCall":{"name":"run_command","args":{"CommandLine":"echo test\nssh -V","Cwd":"C:\\projects\\alice"}}}' | & "C:\ProgramData\Antigravity\hooks\agy-hook.cmd" PreToolUse
+
+
