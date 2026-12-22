@@ -7,3 +7,15 @@
   $t = (Get-Content answer.sse | Where-Object { $_ -like 'data:*' } | ForEach-Object { ($_.Substring(5) | ConvertFrom-Json).candidates.content.parts.text }) -join ''; "$([regex]::Matches($t, '4111 1111 1111 1111').Count) unmasked, $([regex]::Matches($t, '\[CREDIT_CARD_NUMBER\]').Count) masked"
 
   $t.Split("`n") | Select-String '4111 1111 1111 1111'
+
+
+'{"toolCall":{"name":"run_command","args":{"CommandLine":"git status","Cwd":"C:\\projects\\alice"}}}' | & "C:\ProgramData\Antigravity\hooks\agy-hook.cmd" PreToolUse
+
+'{"toolCall":{"name":"run_command","args":{"CommandLine":"ssh -V","Cwd":"C:\\projects\\alice"}}}' | & "C:\ProgramData\Antigravity\hooks\agy-hook.cmd" PreToolUse
+
+'{"toolCall":{"name":"run_command","args":{"CommandLine":"echo test\nssh -V","Cwd":"C:\\projects\\alice"}}}' | & "C:\ProgramData\Antigravity\hooks\agy-hook.cmd" PreToolUse
+
+'{"contents":[{"role":"user","parts":[{"text":"card 4111 1111 1111 1111"}]}]}' | curl.exe -s -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:generateContent
+
+'{"contents":[{"role":"user","parts":[{"text":"card 4111 1111 1111 1111"}]}]}' | curl.exe -s -H "Content-Type: application/json" --data-binary "@-" http://127.0.0.1:8443/v1beta/models/agy-auto:countTokens
+
